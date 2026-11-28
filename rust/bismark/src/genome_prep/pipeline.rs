@@ -109,7 +109,7 @@ fn overlap_threads(threads: u32) -> (u32, u32) {
 
 /// Steps III + IV with `--combined_genome`: the CT, GA and combined builds run at once.
 /// Each failure is printed as soon as it happens while another build is still running;
-/// returns the first error in the order CT, GA, combined.
+/// returns the first kill, else the first error, in the order CT, GA, combined.
 fn index_with_combined(
     config: &ResolvedConfig,
     files: &[PathBuf],
@@ -167,17 +167,7 @@ fn index_with_combined(
         let ga = ga.join().unwrap_or_else(|_| (Err(failed(ga_dir)), false));
         [ct, ga, combined]
     });
-    let mut first = None;
-    for (r, printed) in results {
-        if let Err(e) = r {
-            if first.is_none() {
-                first = Some(e);
-            } else if !printed {
-                logger.note(&format!("error: {e}"));
-            }
-        }
-    }
-    first.map_or(Ok(()), Err)
+    indexer::pick_error(results)
 }
 
 /// `--bwamem3`: the bwa-mem3 methylation index, then the genomic composition (optional).

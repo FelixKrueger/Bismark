@@ -16,9 +16,11 @@ use crate::aligner::aligner::{
     validated_bwamem3_versions,
 };
 use crate::aligner::config::BWAMEM3_INDEX_SUFFIXES;
+use crate::genome_prep::cli::Aligner;
 use crate::genome_prep::convert::open_fasta;
 use crate::genome_prep::discovery::extract_chromosome_name;
 use crate::genome_prep::error::GenomePrepError;
+use crate::genome_prep::indexer::{exit_signal, killed_by};
 use crate::genome_prep::logging::Logger;
 
 /// The index folder inside the genome folder; the aligner looks for it by this name.
@@ -423,6 +425,14 @@ fn run_index(run: &IndexRun, dir: &Path, genome_folder: &Path) -> Result<(), Gen
         genome: genome_folder.to_path_buf(),
         detail: format!("could not run {}: {e}", bin.display()),
     })?;
+    if let Some((signal, _)) = killed_by(status.code(), exit_signal(&status), Aligner::BwaMem3) {
+        return Err(GenomePrepError::IndexerKilled {
+            tool: Aligner::BwaMem3.binary_name().to_string(),
+            dir: genome_folder.to_path_buf(),
+            signal,
+            via_wrapper_code: None,
+        });
+    }
     match status.code() {
         Some(0) => Ok(()),
         Some(3) => Err(GenomePrepError::Bwamem3Memory {
