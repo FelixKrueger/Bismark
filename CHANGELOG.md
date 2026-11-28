@@ -10,7 +10,7 @@
 
 ### bismark_genome_preparation
 
-- **Breaking: `bismark prepare --minimap2 --combined_genome` now stops with an error before writing anything, since `bismark align --combined_index` does not support minimap2 ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN)).**
+- **Breaking: `bismark prepare --minimap2 --combined_genome` now stops with an error before writing anything, since `bismark align --combined_index` does not support minimap2 ([#1301](https://github.com/FelixKrueger/Bismark/pull/1301)).**
 
 ## Bismark 3.5.0 (released 2026-11-26)
 
