@@ -481,6 +481,63 @@ fn prepare_slam_is_rejected() {
         .stdout(predicates::str::contains("--slam").not());
 }
 
+#[test]
+fn prepare_minimap2_combined_genome_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = tmp.path().join("genome");
+    fs::create_dir_all(&genome).unwrap();
+    fs::write(genome.join("g.fa"), b">chr1\nACGT\n").unwrap();
+    let bin = tmp.path().join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("minimap2");
+    fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    for (exe, sub) in [
+        ("bismark", &["prepare"][..]),
+        ("bismark_genome_preparation", &[][..]),
+    ] {
+        for mm2 in ["--minimap2", "--mm2"] {
+            Command::cargo_bin(exe)
+                .unwrap()
+                .env("BISMARK_BIN", &bin)
+                .args(sub)
+                .args([mm2, "--combined_genome", "--genomic_composition"])
+                .arg(&genome)
+                .assert()
+                .code(1)
+                .stderr(
+                    predicates::str::contains("minimap2 mode")
+                        .and(predicates::str::contains("--combined_genome"))
+                        .and(predicates::str::contains("--combined_index")),
+                );
+            assert!(!genome.join("Bisulfite_Genome").exists(), "{exe} {mm2}");
+            assert!(
+                !genome.join("genomic_nucleotide_frequencies.txt").exists(),
+                "{exe} {mm2}"
+            );
+        }
+    }
+
+    // The fake indexer works without --combined_genome.
+    Command::cargo_bin("bismark")
+        .unwrap()
+        .env("BISMARK_BIN", &bin)
+        .args(["prepare", "--minimap2"])
+        .arg(&genome)
+        .assert()
+        .success();
+    assert!(
+        genome
+            .join("Bisulfite_Genome/CT_conversion/genome_mfa.CT_conversion.fa")
+            .is_file()
+    );
+}
+
 /// `--genomic_composition`: the mono/di-nucleotide frequency table vs real
 /// Perl. Exercises lowercase (`uc`), IUPAC ambiguity codes (**counted**, NOT
 /// mapped to `N` — unlike the conversion path), `N`-skipping, di across line

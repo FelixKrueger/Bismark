@@ -37,7 +37,7 @@ A full list of options can also be viewed by typing: `bismark prepare --help`
 
 - `--minimap2/--mm2`
 
-This will create bisulfite indexes for use with minimap2 (https://github.com/lh3/minimap2). This is recommended only for specialist applications such as EM-seq with ONT (Oxford Nanopore Technologies) or PacBio reads. (Default: OFF).
+This will create bisulfite indexes for use with minimap2 (https://github.com/lh3/minimap2). This is recommended only for specialist applications such as EM-seq with ONT (Oxford Nanopore Technologies) or PacBio reads. Does not work in conjunction with `--combined_genome`. (Default: OFF).
 
 - `--bwamem3`
 
