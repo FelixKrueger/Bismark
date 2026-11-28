@@ -23,6 +23,9 @@ sources:
     path: rust/bismark/src/aligner/mod.rs
     commit: a96f6db
   - repo: FelixKrueger/Bismark
+    path: rust/bismark/src/aligner/child_signal.rs
+    commit: 51eedbc
+  - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/stream.rs
     commit: 3225cc7
   - repo: FelixKrueger/Bismark
@@ -97,7 +100,8 @@ Each row gives the start of a message that stops a run, its cause in the code, a
 | `--five_base_index <dir> is a folder; pass the index prefix …` | A `--five_base_index` folder that holds no bwa-mem3 index and no `Bwamem3_Index/` (`resolve_five_base_index`) | Pass the FASTA path the index was built from, or a folder written by `bismark prepare --bwamem3` |
 | `<flag> has no effect with --illumina_5base (bwa-mem3 only): drop it.` (or `--taps`) | `--path_to_bowtie2`, `--path_to_hisat2`, `--path_to_minimap2`, `--path_to_rammap` or an `--mm2_*` option on a 5-Base or TAPS run (`reject_non_bwamem3_flags`) | Drop it; bwa-mem3's folder is set with `--path_to_bwamem3` |
 | `the bwa-mem3 index does not match the genome folder` (or `output header`) | The index was built from another FASTA or assembly; contig names or lengths differ (`check_contigs_match` in `aligner/mod.rs`) | Rebuild the index from the FASTA in the `--genome` folder |
-| `bwa-mem3 ended before writing its SAM header; bwa-mem3 exited with signal 9` | bwa-mem3 was killed while loading its index, usually for lack of memory (`five_base_align_and_call_pe`, `describe_exit` in `aligner/mod.rs`) | Give the job more memory |
+| `bwa-mem3 ended before writing its SAM header; bwa-mem3 exited with signal 9` | bwa-mem3 was killed while loading its index, usually for lack of memory (`five_base_align_and_call_pe`, `describe_exit` in `aligner/mod.rs`); `bismark align` exits 137 (next row) | Give the job more memory |
+| `<aligner> was killed by signal <N>`, on a second `error:` line after the first | `bismark align`: Bowtie 2, HISAT2, minimap2 or bwa-mem3 died of signal N, seen in its exit status (`observe`) or in the `bowtie2`/`hisat2` wrapper's `… -align died with signal N` line (`wrapper_signal`, `Relay`, all in `aligner/child_signal.rs`). The first such signal counts; a sibling that Bismark stops itself does not (`Relay::mark_killed`). Signal 9 adds `(a kill by signal 9 usually means it ran out of memory)`. `align` exits 128 + N, 137 for signal 9; every other failure exits 1 (`failure` in `aligner/child_signal.rs`, called by `run_dispatch` in `aligner/mod.rs`) | For signal 9, give the run more memory |
 | `<file>.meth.fa in the genome folder is a bwa-mem3 index file` | The bwa-mem3 index sits in the `--genome` folder (`run_pe_five_base` in `aligner/mod.rs`) | Move the index to its own folder |
 | `bwa-mem3 <version> is too old or unrecognised` | A 5-Base or TAPS run found a bwa-mem3 older than 0.16.0 (`detect_aligner` in `aligner/aligner.rs`) | Install bwa-mem3 0.18.0 (`mamba install -c bioconda -c conda-forge bwa-mem3`), or pass `--path_to_bwamem3 <dir>` |
 | `bismark prepare --bwamem3`: `<file>: contig <name>, line <n>: …`, or `bwa-mem3 needs more memory than its budget to index <genome>` | A sequence line that bwa-mem3 reads differently from Bismark, such as whitespace, a non-ASCII byte or an empty contig (`stage_input`, `seq_line_len` in `genome_prep/bwamem3.rs`); or `bwa-mem3 index` exited 3 (`run_index`) | Fix that FASTA line (every rejected input: [usage/prepare-a-genome.md](../usage/prepare-a-genome.md)); for memory, raise `--bwamem3_max_memory` or use a machine with more memory |

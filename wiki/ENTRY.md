@@ -19,6 +19,7 @@ Bismark aligns bisulfite, EM-seq, Illumina 5-Base and TAPS sequencing reads to a
 | an aligner option, a rejected flag | `reference/aligner-cli.md` |
 | SLAM-seq, `--slam` | `troubleshooting/errors.md`, `overview.md` |
 | `bismark prepare` exits 137, an indexer killed by a signal, out of memory while building an index | `troubleshooting/errors.md`, `usage/prepare-a-genome.md` |
+| `bismark align` exits 137, an aligner killed by a signal, out of memory while aligning | `troubleshooting/errors.md` |
 | XM, XR, XG, FLAG, BAM tags, methylation call string | `reference/bam-output.md` |
 | mapping efficiency, alignment report, deduplication report | `reference/run-reports.md`, `troubleshooting/data-quality.md` |
 | duplicates, `deduplicate_bismark`, UMI, `--umi_mismatches`, UMI mismatches, RRBS | `usage/deduplicate-alignments.md` |
