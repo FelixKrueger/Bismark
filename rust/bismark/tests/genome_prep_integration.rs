@@ -481,6 +481,63 @@ fn prepare_slam_is_rejected() {
         .stdout(predicates::str::contains("--slam").not());
 }
 
+#[test]
+fn prepare_minimap2_combined_genome_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = tmp.path().join("genome");
+    fs::create_dir_all(&genome).unwrap();
+    fs::write(genome.join("g.fa"), b">chr1\nACGT\n").unwrap();
+    let bin = tmp.path().join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("minimap2");
+    fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    for (exe, sub) in [
+        ("bismark", &["prepare"][..]),
+        ("bismark_genome_preparation", &[][..]),
+    ] {
+        for mm2 in ["--minimap2", "--mm2"] {
+            Command::cargo_bin(exe)
+                .unwrap()
+                .env("BISMARK_BIN", &bin)
+                .args(sub)
+                .args([mm2, "--combined_genome", "--genomic_composition"])
+                .arg(&genome)
+                .assert()
+                .code(1)
+                .stderr(
+                    predicates::str::contains("minimap2 mode")
+                        .and(predicates::str::contains("--combined_genome"))
+                        .and(predicates::str::contains("--combined_index")),
+                );
+            assert!(!genome.join("Bisulfite_Genome").exists(), "{exe} {mm2}");
+            assert!(
+                !genome.join("genomic_nucleotide_frequencies.txt").exists(),
+                "{exe} {mm2}"
+            );
+        }
+    }
+
+    // The fake indexer works without --combined_genome.
+    Command::cargo_bin("bismark")
+        .unwrap()
+        .env("BISMARK_BIN", &bin)
+        .args(["prepare", "--minimap2"])
+        .arg(&genome)
+        .assert()
+        .success();
+    assert!(
+        genome
+            .join("Bisulfite_Genome/CT_conversion/genome_mfa.CT_conversion.fa")
+            .is_file()
+    );
+}
+
 /// `--genomic_composition`: the mono/di-nucleotide frequency table vs real
 /// Perl. Exercises lowercase (`uc`), IUPAC ambiguity codes (**counted**, NOT
 /// mapped to `N` — unlike the conversion path), `N`-skipping, di across line
@@ -604,5 +661,667 @@ fn perl_vs_rust_prepare_subcommand() {
         let p = fs::read(perl_dir.join(sub)).unwrap();
         let r = fs::read(rust_dir.join(sub)).unwrap();
         assert_eq!(p, r, "byte mismatch vs Perl in {sub} (bismark prepare)");
+    }
+}
+
+// ── --combined_genome: the three indexers run at once ──
+
+/// A fake indexer `tool` that logs argv to `argv.log` in its cwd and obeys the per-dir
+/// `FAKE_*` variables below; `version` exits 0 at once.
+fn fake_logging_indexer_dir(parent: &Path, tool: &str) -> PathBuf {
+    let bin = parent.join("fakebin_logging");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join(tool);
+    write_exec(
+        &script,
+        r#"#!/bin/sh
+[ "$1" = version ] && exit 0
+echo "$*" >> argv.log
+d=$(basename "$(pwd -P)")
+case " $FAKE_SLOW_DIRS " in
+  *" $d "*) sleep 2 ;;
+esac
+case " $FAKE_KILL_DIRS " in
+  *" $d "*) kill -9 $$ ;;
+esac
+case " $FAKE_FAIL_DIRS " in
+  *" $d "*) exit "${FAKE_EXIT_CODE:-1}" ;;
+esac
+if [ -n "$FAKE_RENDEZVOUS" ]; then
+  : > started
+  i=0
+  while [ ! -e ../CT_conversion/started ] || [ ! -e ../GA_conversion/started ] || [ ! -e ../Combined/started ]; do
+    i=$((i + 1))
+    [ "$i" -gt 600 ] && exit 1
+    sleep 0.1
+  done
+fi
+sleep "${FAKE_SLEEP:-0}"
+: > done
+echo "fake $d done" >&2
+"#,
+    );
+    bin
+}
+
+/// Write an executable script; retry its first exec while another test's fork holds it open.
+fn write_exec(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..100 {
+            match std::process::Command::new(path).arg("version").output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+/// A two-chromosome genome folder under `parent`.
+fn small_genome(parent: &Path) -> PathBuf {
+    let genome = parent.join("genome");
+    fs::create_dir_all(&genome).unwrap();
+    fs::write(genome.join("g.fa"), b">chr1\nACGTACGT\n>chr2\nGGCCTTAA\n").unwrap();
+    genome
+}
+
+/// One indexer call parsed from `argv.log`: (thread count, index basename).
+fn logged_call(dir: &Path) -> (u32, String) {
+    let log = fs::read_to_string(dir.join("argv.log"))
+        .unwrap_or_else(|e| panic!("no argv.log in {}: {e}", dir.display()));
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected one call in {}: {log:?}",
+        dir.display()
+    );
+    let toks: Vec<&str> = lines[0].split_whitespace().collect();
+    let after = |flag: &str| {
+        let i = toks.iter().position(|t| *t == flag).unwrap_or_else(|| {
+            panic!("{flag} missing in {:?}", lines[0]);
+        });
+        toks[i + 1]
+    };
+    // `--threads N [--large-index] -f <fasta list> <basename>`
+    (
+        after("--threads").parse().unwrap(),
+        toks.last().unwrap().to_string(),
+    )
+}
+
+fn run_prepare(
+    genome: &Path,
+    bin: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = Command::cargo_bin("bismark_genome_preparation").unwrap();
+    cmd.env("BISMARK_BIN", bin)
+        .env_remove("FAKE_FAIL_DIRS")
+        .env_remove("FAKE_RENDEZVOUS")
+        .env_remove("FAKE_SLEEP")
+        .env_remove("FAKE_SLOW_DIRS")
+        .env_remove("FAKE_KILL_DIRS")
+        .env_remove("FAKE_EXIT_CODE")
+        .env_remove("FAKE_SIG");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args).arg(genome).output().unwrap()
+}
+
+#[test]
+fn combined_genome_splits_threads_bowtie2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "4"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")), (2, "BS_CT".into()));
+    assert_eq!(logged_call(&bg.join("GA_conversion")), (2, "BS_GA".into()));
+    assert_eq!(logged_call(&bg.join("Combined")), (4, "BS_combined".into()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("(threads: combined 4, C->T 2, G->A 2)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn without_combined_genome_each_indexer_gets_parallel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(&genome, &bin, &["--parallel", "4"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")), (4, "BS_CT".into()));
+    assert_eq!(logged_call(&bg.join("GA_conversion")), (4, "BS_GA".into()));
+    assert!(!bg.join("Combined").exists());
+}
+
+#[test]
+fn combined_genome_default_runs_three_single_threaded_indexers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(&genome, &bin, &["--combined_genome"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")).0, 1);
+    assert_eq!(logged_call(&bg.join("GA_conversion")).0, 1);
+    assert_eq!(logged_call(&bg.join("Combined")).0, 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("(threads: combined 1, C->T 1, G->A 1)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn combined_genome_splits_threads_hisat2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "hisat2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--hisat2", "--combined_genome", "--parallel", "2"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")), (1, "BS_CT".into()));
+    assert_eq!(logged_call(&bg.join("GA_conversion")), (1, "BS_GA".into()));
+    assert_eq!(logged_call(&bg.join("Combined")), (2, "BS_combined".into()));
+}
+
+/// Each fake waits until all three have started, so this passes only if they run at once.
+#[test]
+fn combined_genome_indexers_run_concurrently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_RENDEZVOUS", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    for d in ["CT_conversion", "GA_conversion", "Combined"] {
+        assert!(bg.join(d).join("done").exists(), "{d} did not finish");
+    }
+}
+
+#[test]
+fn combined_indexer_failure_waits_for_the_per_strand_indexers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_FAIL_DIRS", "Combined"), ("FAKE_SLEEP", "1")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Bisulfite_Genome/Combined (waiting for the other indexers to finish)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("failed to build the index for "),
+        "{stderr}"
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert!(bg.join("CT_conversion/done").exists());
+    assert!(bg.join("GA_conversion/done").exists());
+}
+
+#[test]
+fn per_strand_indexer_failure_waits_for_the_combined_indexer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_FAIL_DIRS", "CT_conversion"), ("FAKE_SLEEP", "1")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .contains("Bisulfite_Genome/CT_conversion (waiting for the other indexers to finish)"),
+        "{stderr}"
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert!(bg.join("Combined/done").exists());
+    assert!(bg.join("GA_conversion/done").exists());
+}
+
+#[test]
+fn combined_fasta_write_failure_waits_for_the_per_strand_indexers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    // A directory where the combined FASTA goes makes its write fail.
+    fs::create_dir_all(genome.join("Bisulfite_Genome/Combined/genome_mfa.combined.fa")).unwrap();
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_SLEEP", "1")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Is a directory")
+            && stderr.contains("(waiting for the other indexers to finish)"),
+        "{stderr}"
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert!(bg.join("CT_conversion/done").exists());
+    assert!(bg.join("GA_conversion/done").exists());
+    assert!(!bg.join("Combined/argv.log").exists());
+}
+
+/// The C->T failure is printed before the still-running G->A build finishes.
+#[test]
+fn per_strand_failure_is_reported_before_the_other_builds_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_FAIL_DIRS", "CT_conversion"), ("FAKE_SLEEP", "2")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let note = stderr
+        .find("CT_conversion (waiting for the other indexers to finish)")
+        .unwrap_or_else(|| panic!("no early note: {stderr}"));
+    let ga_done = stderr
+        .find("fake GA_conversion done")
+        .unwrap_or_else(|| panic!("GA did not finish: {stderr}"));
+    assert!(note < ga_done, "{stderr}");
+}
+
+/// When both sides fail, the C->T error is the one returned and the combined one is still shown.
+#[test]
+fn both_sides_failing_returns_the_per_strand_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[
+            ("FAKE_FAIL_DIRS", "CT_conversion Combined"),
+            ("FAKE_SLEEP", "1"),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Bisulfite_Genome/Combined"), "{stderr}");
+    let last = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap();
+    assert!(
+        last.starts_with("error: ") && last.ends_with("Bisulfite_Genome/CT_conversion"),
+        "{stderr}"
+    );
+    assert!(genome.join("Bisulfite_Genome/GA_conversion/done").exists());
+}
+
+// ── An indexer killed by a signal: exit 128 + N ──
+
+/// The `error: ` lines of a run's stderr.
+#[cfg(unix)]
+fn error_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|l| l.starts_with("error: "))
+        .collect()
+}
+
+/// Runs `prepare` with the logging fake `tool` and returns (exit code, stderr).
+#[cfg(unix)]
+fn prepare_with(tool: &str, args: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), tool);
+    let out = run_prepare(&genome, &bin, args, envs);
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_indexer_exits_128_plus_the_signal() {
+    let (code, stderr) = prepare_with(
+        "bowtie2-build",
+        &["--parallel", "2"],
+        &[("FAKE_KILL_DIRS", "CT_conversion")],
+    );
+    assert_eq!(code, Some(137), "{stderr}");
+    assert_eq!(kill_lines(&stderr), 1, "{stderr}");
+    let last = *error_lines(&stderr).last().unwrap();
+    assert!(
+        last.contains("'bowtie2-build' was killed by signal 9")
+            && last.contains("Bisulfite_Genome/CT_conversion")
+            && last.ends_with("(a kill by signal 9 usually means it ran out of memory)"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bowtie2_wrapper_exit_code_reads_as_a_signal_only_for_bowtie2() {
+    let wrapper = [
+        ("FAKE_FAIL_DIRS", "CT_conversion"),
+        ("FAKE_EXIT_CODE", "247"),
+    ];
+    let (code, stderr) = prepare_with("bowtie2-build", &["--parallel", "2"], &wrapper);
+    assert_eq!(code, Some(137), "{stderr}");
+    assert!(
+        stderr.contains("(the bowtie2-build wrapper exited 247)"),
+        "{stderr}"
+    );
+    let (code, stderr) = prepare_with("hisat2-build", &["--hisat2", "--parallel", "2"], &wrapper);
+    assert_eq!(code, Some(1), "{stderr}");
+    let (code, stderr) = prepare_with(
+        "bowtie2-build",
+        &["--parallel", "2"],
+        &[
+            ("FAKE_FAIL_DIRS", "CT_conversion"),
+            ("FAKE_EXIT_CODE", "255"),
+        ],
+    );
+    assert_eq!(code, Some(1), "{stderr}");
+    let (code, stderr) = prepare_with(
+        "hisat2-build",
+        &["--hisat2", "--parallel", "2"],
+        &[("FAKE_KILL_DIRS", "GA_conversion")],
+    );
+    assert_eq!(code, Some(137), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn minimap2_kill_exits_137() {
+    let (code, stderr) = prepare_with(
+        "minimap2",
+        &["--minimap2", "--parallel", "2"],
+        &[("FAKE_KILL_DIRS", "GA_conversion")],
+    );
+    assert_eq!(code, Some(137), "{stderr}");
+}
+
+/// The number of `error:` lines that report a kill.
+#[cfg(unix)]
+fn kill_lines(stderr: &str) -> usize {
+    error_lines(stderr)
+        .iter()
+        .filter(|l| l.contains("was killed by signal"))
+        .count()
+}
+
+/// Exit 137, the C->T error shown once, and the kill as the last `error:` line.
+#[cfg(unix)]
+fn assert_kill_returned_and_ct_error_once(code: Option<i32>, stderr: &str) {
+    assert_eq!(code, Some(137), "{stderr}");
+    let errors = error_lines(stderr);
+    let ct = errors
+        .iter()
+        .filter(|l| l.contains("failed to build the index for") && l.contains("CT_conversion"))
+        .count();
+    assert_eq!(ct, 1, "{stderr}");
+    assert!(
+        errors.last().unwrap().contains("was killed by signal 9"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_kill_wins_over_a_later_plain_failure() {
+    let (code, stderr) = prepare_with(
+        "bowtie2-build",
+        &["--combined_genome", "--parallel", "2"],
+        &[
+            ("FAKE_KILL_DIRS", "Combined"),
+            ("FAKE_FAIL_DIRS", "CT_conversion"),
+            ("FAKE_SLOW_DIRS", "CT_conversion"),
+        ],
+    );
+    assert_kill_returned_and_ct_error_once(code, &stderr);
+    // The kill came first, so it is also printed early with the waiting note.
+    let first = error_lines(&stderr)[0];
+    assert!(
+        first.contains("was killed by signal 9")
+            && first.ends_with("(waiting for the other indexers to finish)"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_kill_wins_over_an_earlier_plain_failure() {
+    let (code, stderr) = prepare_with(
+        "bowtie2-build",
+        &["--combined_genome", "--parallel", "2"],
+        &[
+            ("FAKE_FAIL_DIRS", "CT_conversion"),
+            ("FAKE_KILL_DIRS", "Combined"),
+            ("FAKE_SLOW_DIRS", "Combined"),
+        ],
+    );
+    assert_kill_returned_and_ct_error_once(code, &stderr);
+    // The plain failure came first; the kill finished last and is printed once.
+    assert!(
+        error_lines(&stderr)[0].contains("CT_conversion"),
+        "{stderr}"
+    );
+    assert_eq!(kill_lines(&stderr), 1, "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn per_strand_kill_wins_over_the_other_strands_failure() {
+    let (code, stderr) = prepare_with(
+        "bowtie2-build",
+        &["--parallel", "2"],
+        &[
+            ("FAKE_FAIL_DIRS", "CT_conversion"),
+            ("FAKE_KILL_DIRS", "GA_conversion"),
+        ],
+    );
+    assert_kill_returned_and_ct_error_once(code, &stderr);
+    assert_eq!(kill_lines(&stderr), 1, "{stderr}");
+    let (code, stderr) = prepare_with(
+        "bowtie2-build",
+        &["--parallel", "2"],
+        &[
+            ("FAKE_KILL_DIRS", "CT_conversion"),
+            ("FAKE_FAIL_DIRS", "GA_conversion"),
+        ],
+    );
+    assert_eq!(code, Some(137), "{stderr}");
+    let errors = error_lines(&stderr);
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|l| l.contains("failed to build") && l.contains("GA_conversion"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(errors.last().unwrap().contains("CT_conversion"), "{stderr}");
+    assert_eq!(kill_lines(&stderr), 1, "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn validation_error_exits_1() {
+    let (code, stderr) = prepare_with("bowtie2-build", &["--parallel", "1"], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn bismark_prepare_multicall_exits_137_on_a_kill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = Command::cargo_bin("bismark")
+        .unwrap()
+        .env("BISMARK_BIN", &bin)
+        .env_remove("FAKE_FAIL_DIRS")
+        .env_remove("FAKE_SLOW_DIRS")
+        .env_remove("FAKE_EXIT_CODE")
+        .env_remove("FAKE_RENDEZVOUS")
+        .env_remove("FAKE_SLEEP")
+        .env("FAKE_KILL_DIRS", "GA_conversion")
+        .args(["prepare", "--parallel", "2"])
+        .arg(&genome)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(137),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The real `bowtie2-build` Python wrapper from `PATH`, copied into `dir`; `None` when it is
+/// not there (a panic under `$CI`, where it must be).
+#[cfg(unix)]
+fn copy_real_bowtie2_build_wrapper(dir: &Path) -> Option<PathBuf> {
+    let found = std::process::Command::new("sh")
+        .args(["-c", "command -v bowtie2-build"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let ci = std::env::var_os("CI").is_some();
+    let Some(path) = found else {
+        assert!(
+            !ci,
+            "bowtie2-build not on PATH but $CI is set: the wrapper test must run"
+        );
+        eprintln!("skipping: bowtie2-build not on PATH");
+        return None;
+    };
+    // The wrapper finds bowtie2-build-s next to its own real path, so copy, don't link.
+    let real = fs::canonicalize(&path).unwrap();
+    let text = fs::read_to_string(&real).unwrap_or_default();
+    if !text.lines().next().unwrap_or("").contains("python") {
+        assert!(
+            !ci,
+            "{} is not the Python wrapper this test expects",
+            real.display()
+        );
+        eprintln!("skipping: {} is not a Python wrapper", real.display());
+        return None;
+    }
+    let copy = dir.join("bowtie2-build");
+    write_exec(&copy, &text);
+    Some(copy)
+}
+
+/// The real wrapper reports its binary's death by signal N as exit 256 - N; prepare exits 128 + N.
+#[cfg(unix)]
+#[test]
+fn real_bowtie2_build_wrapper_kill_exits_128_plus_the_signal() {
+    for (sig, want_code, wrapper_code) in [("9", 137, "247"), ("15", 143, "241")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        if copy_real_bowtie2_build_wrapper(&bin).is_none() {
+            return;
+        }
+        // The wrapper runs `bowtie2-build-s --version` first; any other call is the build.
+        for name in ["bowtie2-build-s", "bowtie2-build-l"] {
+            write_exec(
+                &bin.join(name),
+                "#!/bin/sh\ncase \"$1\" in --version|version) echo fake; exit 0 ;; esac\nkill -\"$FAKE_SIG\" $$\n",
+            );
+        }
+        let genome = small_genome(tmp.path());
+        let out = run_prepare(&genome, &bin, &["--parallel", "2"], &[("FAKE_SIG", sig)]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(want_code), "signal {sig}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "(the bowtie2-build wrapper exited {wrapper_code})"
+            )),
+            "signal {sig}: {stderr}"
+        );
     }
 }

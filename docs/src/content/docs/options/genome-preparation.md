@@ -37,7 +37,7 @@ A full list of options can also be viewed by typing: `bismark prepare --help`
 
 - `--minimap2/--mm2`
 
-This will create bisulfite indexes for use with minimap2 (https://github.com/lh3/minimap2). This is recommended only for specialist applications such as EM-seq with ONT (Oxford Nanopore Technologies) or PacBio reads. (Default: OFF).
+This will create bisulfite indexes for use with minimap2 (https://github.com/lh3/minimap2). This is recommended only for specialist applications such as EM-seq with ONT (Oxford Nanopore Technologies) or PacBio reads. Does not work in conjunction with `--combined_genome`. (Default: OFF).
 
 - `--bwamem3`
 
@@ -49,7 +49,7 @@ This will create bisulfite indexes for use with minimap2 (https://github.com/lh3
 
 - `--parallel INT`
 
-Use several threads for each indexing process to speed up the genome preparation step. Remember that the indexing is run twice in parallel already (for the top and bottom strand separately), so e.g. `--parallel 4` will use 8 threads in total. With `--bwamem3` there is one indexer and `--parallel` (1 or more) sets its thread count; without it, bwa-mem3 uses all cores. Please also see `--large-index` for parallel processing of VERY LARGE genomes (e.g. the axolotl)
+Use several threads for each indexing process to speed up the genome preparation step. Remember that the indexing is run twice in parallel already (for the top and bottom strand separately), so e.g. `--parallel 4` will use 8 threads in total. With `--combined_genome` (Bowtie 2 or HISAT2) a third indexer, for the combined index, runs at the same time with `--parallel` threads, and the C→T and G→A indexers get half as many each (at least 1), so `--parallel 4` still uses 8 cores; without `--parallel` the three indexers use one thread each, 3 cores. With `--bwamem3` there is one indexer and `--parallel` (1 or more) sets its thread count; without it, bwa-mem3 uses all cores. Please also see `--large-index` for parallel processing of VERY LARGE genomes (e.g. the axolotl)
 
 - `--single_fasta`
 
@@ -58,6 +58,10 @@ Use several threads for each indexing process to speed up the genome preparation
 - `--genomic_composition`
 
   Calculate and extract the genomic sequence composition for mono- and di-nucleotides and write the genomic composition table _genomic_nucleotide_frequencies.txt_ to the genome folder. This may be useful later on when using `bismark bam2nuc` or the Bismark option `--nucleotide_coverage`.
+
+- `--combined_genome`
+
+  Also build one combined C→T + G→A index in `Bisulfite_Genome/Combined/`, for `bismark --combined_index` with Bowtie 2 or HISAT2. It builds at the same time as the C→T and G→A indexes, so peak memory is the sum of the three builds, and a lower `--parallel` doesn't reduce it: about 26–29 GiB for a human genome with Bowtie 2. Does not work in conjunction with `--minimap2`. (Default: OFF).
 
 - `--large-index`
 
@@ -73,7 +77,7 @@ Force generated index to be 'large', even if reference has fewer than 4 billion 
 
 This script is supposed to convert a specified reference genome into two different bisulfite converted versions and index them for alignments with Bowtie 2 (default), HISAT2 or minimap2. The first bisulfite genome will have all Cs converted to Ts (C->T), and the other one will have all Gs converted to As (G->A).
 Both bisulfite genomes will be stored in subfolders within the reference genome folder containing the unconverted reference sequence (in FastA format). Once the bisulfite
-conversion has been completed, the program will fork and launch two simultaneous instances of the Bowtie 2, HISAT2 or minimap2 indexer (`bowtie2-build` or `hisat2-build` or `minimap2 -d`, respectively). Here is the structure of the reference genome folder after successful indexing (with Bowtie2 in this case):
+conversion has been completed, the program will fork and launch two simultaneous instances (three with `--combined_genome`) of the Bowtie 2, HISAT2 or minimap2 indexer (`bowtie2-build` or `hisat2-build` or `minimap2 -d`, respectively). Here is the structure of the reference genome folder after successful indexing (with Bowtie2 in this case):
 
 ```
 ├── Bisulfite_Genome

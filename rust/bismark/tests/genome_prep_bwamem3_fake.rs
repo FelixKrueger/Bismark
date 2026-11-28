@@ -239,25 +239,37 @@ fn a_rebuild_replaces_the_old_index() {
 /// Each failure leaves an existing index and the genome folder as they were.
 #[test]
 fn failures_keep_the_existing_index() {
-    let cases: [(&str, &str, &str); 8] = [
-        ("FAKE_EXIT", "3", "the detected RAM less a reserve"),
-        ("FAKE_EXIT", "1", "exit status: 1"),
-        ("FAKE_EXIT", "5", "exit status: 5"),
-        ("FAKE_EXIT", "kill", "signal"),
-        ("FAKE_OMIT", "meth.pac", "did not write genome.fa.meth.pac"),
+    let cases: [(&str, &str, &str, i32); 8] = [
+        ("FAKE_EXIT", "3", "the detected RAM less a reserve", 1),
+        ("FAKE_EXIT", "1", "exit status: 1", 1),
+        ("FAKE_EXIT", "5", "exit status: 5", 1),
+        (
+            "FAKE_EXIT",
+            "kill",
+            "the indexer 'bwa-mem3' was killed by signal 9",
+            137,
+        ),
+        (
+            "FAKE_OMIT",
+            "meth.pac",
+            "did not write genome.fa.meth.pac",
+            1,
+        ),
         (
             "FAKE_ANN_NAME",
             "chrZ",
             "`chrZ` (4 bp) in the index, `chrA` (4 bp) in the genome",
+            1,
         ),
-        ("FAKE_VERSION", "0.15.0", "too old"),
+        ("FAKE_VERSION", "0.15.0", "too old", 1),
         (
             "FAKE_EXTRA",
             "alt",
             "files Bismark does not expect: genome.fa.alt",
+            1,
         ),
     ];
-    for (var, value, want) in cases {
+    for (var, value, want, code) in cases {
         let s = setup();
         let old = s.genome.join("Bwamem3_Index");
         fs::create_dir(&old).unwrap();
@@ -266,7 +278,7 @@ fn failures_keep_the_existing_index() {
             .env(var, value)
             .arg(&s.genome)
             .assert()
-            .failure()
+            .code(code)
             .stderr(predicate::str::contains(want));
         assert_eq!(sorted_names(&old), ["keep"], "{var}={value}");
         assert_eq!(

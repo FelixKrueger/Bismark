@@ -5,7 +5,7 @@ description: The messages that stop a run (including bwa-mem3, streamed-run and 
 tags: [troubleshooting, errors, bwa-mem3, streaming, output-names]
 page_id: errors
 subject_status: current
-updated: 2026-11-26
+updated: 2026-11-28
 sources:
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/error.rs
@@ -22,6 +22,9 @@ sources:
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/mod.rs
     commit: a96f6db
+  - repo: FelixKrueger/Bismark
+    path: rust/bismark/src/aligner/child_signal.rs
+    commit: 51eedbc
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/stream.rs
     commit: 3225cc7
@@ -48,7 +51,16 @@ sources:
     commit: 3225cc7
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/cli.rs
-    commit: a96f6db
+    commit: cad133c
+  - repo: FelixKrueger/Bismark
+    path: rust/bismark/src/genome_prep/pipeline.rs
+    commit: fafa53e
+  - repo: FelixKrueger/Bismark
+    path: rust/bismark/src/genome_prep/error.rs
+    commit: fafa53e
+  - repo: FelixKrueger/Bismark
+    path: rust/bismark/src/genome_prep/indexer.rs
+    commit: fafa53e
 ---
 
 # Errors that stop a run
@@ -71,6 +83,9 @@ Each row gives the start of a message that stops a run, its cause in the code, a
 | `Please select a value for -p of 2 or more!` | `-p 1` | Drop `-p`, or use 2 or more |
 | `--slam is not supported: Bismark 3.x has no SLAM-seq mode.` | `bismark align --slam`; the hidden flag is checked before any other option (`reject_slam` in `aligner/config.rs`, called first by `run` in `aligner/mod.rs` and by `resolve`) | Drop `--slam` |
 | `--slam was removed in Bismark 3.5.0: the Bismark 3.x aligner has no SLAM-seq mode.` | `bismark prepare --slam`; the hidden flag is checked before the genome folder is read (`Cli::validate` in `genome_prep/cli.rs`) | Drop `--slam` |
+| `minimap2 mode does not work in conjunction with --combined_genome` | `bismark prepare --minimap2 --combined_genome`, checked before anything is written, because `bismark align --combined_index` does not support minimap2 (`Cli::validate` in `genome_prep/cli.rs`) | Drop `--combined_genome`, or build with Bowtie 2 or HISAT2: [usage/prepare-a-genome.md](../usage/prepare-a-genome.md) |
+| `the indexer '<tool>' failed to build the index for <dir>` | `bismark prepare`: `bowtie2-build`, `hisat2-build` or `minimap2` exited non-zero without being killed (next row), or could not start (`IndexerFailed` in `genome_prep/error.rs`); `prepare` exits 1. With `--combined_genome` the C→T, G→A and combined builds run at once: a failure is printed with `(waiting for the other indexers to finish)` while another build still runs, and the run stops when all have finished (`index_with_combined` in `genome_prep/pipeline.rs`) | Read the indexer's own output above the message |
+| `the indexer '<tool>' was killed by signal <N> while building the index for <dir>` | `bismark prepare`: `bowtie2-build`, `hisat2-build`, `minimap2` or `bwa-mem3 index` died of signal N (`IndexerKilled` in `genome_prep/error.rs`). The `bowtie2-build` wrapper reports that as exit code 256 − N, which is read as a signal for Bowtie 2 only (codes 225–254) and adds `(the bowtie2-build wrapper exited <code>)` (`killed_by` in `genome_prep/indexer.rs`). Signal 9 adds `(a kill by signal 9 usually means it ran out of memory)`. `prepare` exits 128 + N, 137 for signal 9 (`exit_code` in `genome_prep/error.rs`). When several builds fail, the kill is the last `error:` line and every other error is printed above it (`pick_error` in `genome_prep/indexer.rs`) | For signal 9, give the run more memory; with `--combined_genome` the three builds are in memory at once |
 | `<a> and <b> would both write their output to the name '<name>'` | Two aligner inputs (read 1 for paired-end) get the same output name, or `--basename` was given with more than one input (`reject_output_name_collision` in `aligner/config.rs`) | Rename one input, or run each with its own `--output_dir`; how outputs are named: [usage/align-reads.md](../usage/align-reads.md) |
 | `<a> and <b> would both write their mate-2 reads to '<file>'` | `--unmapped` or `--ambiguous` with two `-1`/`-2` pairs whose read-2 files have the same file name (`reject_output_name_collision` in `aligner/config.rs`) | Rename one read-2 file, or run each pair with its own `--output_dir` |
 | `bwa-mem3 index file <file> is missing` | A bwa-mem3 index file is missing (`check_bwamem3_index_files` in `aligner/config.rs`) | For `<genome>/Bwamem3_Index/`, rebuild it with `bismark prepare --bwamem3 <genome>`; for a hand-built index, rebuild it with `bwa-mem3 index --meth <genome.fa>` |
@@ -85,7 +100,8 @@ Each row gives the start of a message that stops a run, its cause in the code, a
 | `--five_base_index <dir> is a folder; pass the index prefix …` | A `--five_base_index` folder that holds no bwa-mem3 index and no `Bwamem3_Index/` (`resolve_five_base_index`) | Pass the FASTA path the index was built from, or a folder written by `bismark prepare --bwamem3` |
 | `<flag> has no effect with --illumina_5base (bwa-mem3 only): drop it.` (or `--taps`) | `--path_to_bowtie2`, `--path_to_hisat2`, `--path_to_minimap2`, `--path_to_rammap` or an `--mm2_*` option on a 5-Base or TAPS run (`reject_non_bwamem3_flags`) | Drop it; bwa-mem3's folder is set with `--path_to_bwamem3` |
 | `the bwa-mem3 index does not match the genome folder` (or `output header`) | The index was built from another FASTA or assembly; contig names or lengths differ (`check_contigs_match` in `aligner/mod.rs`) | Rebuild the index from the FASTA in the `--genome` folder |
-| `bwa-mem3 ended before writing its SAM header; bwa-mem3 exited with signal 9` | bwa-mem3 was killed while loading its index, usually for lack of memory (`five_base_align_and_call_pe`, `describe_exit` in `aligner/mod.rs`) | Give the job more memory |
+| `bwa-mem3 ended before writing its SAM header; bwa-mem3 exited with signal 9` | bwa-mem3 was killed while loading its index, usually for lack of memory (`five_base_align_and_call_pe`, `describe_exit` in `aligner/mod.rs`); `bismark align` exits 137 (next row) | Give the job more memory |
+| `<aligner> was killed by signal <N>`, on a second `error:` line after the first | `bismark align`: Bowtie 2, HISAT2, minimap2 or bwa-mem3 died of signal N, seen in its exit status (`observe`) or in the `bowtie2`/`hisat2` wrapper's `… -align died with signal N` line (`wrapper_signal`, `Relay`, all in `aligner/child_signal.rs`). The first such signal counts; a sibling that Bismark stops itself does not (`Relay::mark_killed`). Signal 9 adds `(a kill by signal 9 usually means it ran out of memory)`. `align` exits 128 + N, 137 for signal 9; every other failure exits 1 (`failure` in `aligner/child_signal.rs`, called by `run_dispatch` in `aligner/mod.rs`) | For signal 9, give the run more memory |
 | `<file>.meth.fa in the genome folder is a bwa-mem3 index file` | The bwa-mem3 index sits in the `--genome` folder (`run_pe_five_base` in `aligner/mod.rs`) | Move the index to its own folder |
 | `bwa-mem3 <version> is too old or unrecognised` | A 5-Base or TAPS run found a bwa-mem3 older than 0.16.0 (`detect_aligner` in `aligner/aligner.rs`) | Install bwa-mem3 0.18.0 (`mamba install -c bioconda -c conda-forge bwa-mem3`), or pass `--path_to_bwamem3 <dir>` |
 | `bismark prepare --bwamem3`: `<file>: contig <name>, line <n>: …`, or `bwa-mem3 needs more memory than its budget to index <genome>` | A sequence line that bwa-mem3 reads differently from Bismark, such as whitespace, a non-ASCII byte or an empty contig (`stage_input`, `seq_line_len` in `genome_prep/bwamem3.rs`); or `bwa-mem3 index` exited 3 (`run_index`) | Fix that FASTA line (every rejected input: [usage/prepare-a-genome.md](../usage/prepare-a-genome.md)); for memory, raise `--bwamem3_max_memory` or use a machine with more memory |

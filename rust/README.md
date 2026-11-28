@@ -44,7 +44,7 @@ A multi-arch image is published to the GitHub Container Registry:
 
 ```bash
 docker pull ghcr.io/felixkrueger/bismark:latest      # latest release
-docker pull ghcr.io/felixkrueger/bismark:3.5.0       # pinned
+docker pull ghcr.io/felixkrueger/bismark:3.5.1       # pinned
 ```
 
 The tools use their **canonical** names (`bismark`, `deduplicate_bismark`, …), so the image is a drop-in for pipelines such as nf-core/methylseq. (The `bismark` command in the container is a thin version-probe wrapper that reports the suite version in methylseq's expected format, then execs the real aligner; every other tool is the real binary.)
@@ -177,6 +177,10 @@ The per-tool crate/version columns are the historical/frozen record: since the P
 
 Reverse-chronological log of the main Rust-rewrite shipping events. One headline per event; per-crate detail is in the crate READMEs/CHANGELOGs.
 
+- **2026-11-28** — `bismark_genome_preparation` **signal-aware exit codes** ([#1306](https://github.com/FelixKrueger/Bismark/pull/1306); `plans/11282026_prepare-indexer-signal-exit/`) — `bismark prepare` exits 128 + N when `bowtie2-build` (its wrapper reports a kill as exit 256 − N), `hisat2-build`, `minimap2` or `bwa-mem3 index` is killed by signal N, so Nextflow retries an out-of-memory genome build; `GenomePrepError` is `#[non_exhaustive]` with a new `IndexerKilled` variant.
+- **2026-11-28** — `bismark_genome_preparation` **combined index built alongside the per-strand ones** ([#1302](https://github.com/FelixKrueger/Bismark/pull/1302); `plans/11272026_genome-prep-combined-threads/`) — with `--combined_genome` the three indexers run at once (combined N threads, C→T/G→A N/2 each); GRCh38 Bowtie 2 at `--parallel 8`: whole run 69 → 45 min, peak RSS 16 → 26 GiB, index bytes unchanged.
+- **2026-11-28** — `bismark_genome_preparation` **rejects `--minimap2 --combined_genome`** ([#1301](https://github.com/FelixKrueger/Bismark/pull/1301); `plans/11282026_prepare-reject-minimap2-combined/`) — `Cli::validate` stops before anything is written, since `bismark align --combined_index` does not support minimap2; GRCh38 no longer spends ~21 GiB of peak memory on an unusable `BS_combined.mmi`.
+- **2026-11-27** — `bismark` aligner **signal-aware exit codes** ([#1300](https://github.com/FelixKrueger/Bismark/pull/1300); `plans/11272026_methylseq-right-size-resources/`) — `bismark align` exits 128 + N when an aligner is killed by signal N (137 for an OOM kill), including through the `bowtie2`/`hisat2` wrappers, so Nextflow retries it; the combined-index report line drops "experimental".
 - **2026-11-26** — `bismark_genome_preparation` + aligner **`--slam` removed** ([#1298](https://github.com/FelixKrueger/Bismark/pull/1298); `plans/11262026_slam-deprecation/`) — `bismark prepare --slam` no longer builds a T→C genome; `--slam` is hidden in `prepare` and `align` and stops each with its own message, checked first; the `perl_vs_rust_slam` oracle is gone (CI expects 12).
 - **2026-11-26** — `bismark` aligner **5-Base CLI wording** ([#1293](https://github.com/FelixKrueger/Bismark/pull/1293); `plans/11262026_5base-cli-wording/`) — `--five_base_index` shows `<PATH>` in `bismark align --help`, and the splice flags' 5-Base/TAPS rejection says bwa-mem3 does not do spliced alignment.
 - **2026-11-25** — `bismark` aligner **`--illumina_5base` aligns with bwa-mem3 only** ([#1291](https://github.com/FelixKrueger/Bismark/pull/1291); `plans/11252026_5base-bwamem3-only/`) — `--minimap2`, `--bowtie2`, `--hisat2`, `--rammap`, their `--path_to_*` and the `--mm2_*` flags stop a 5-Base or TAPS run before anything is read or written; the engine-independent 5-Base tests run on a fake bwa-mem3 in every CI job, the ground-truth gates also on real bwa-mem3.

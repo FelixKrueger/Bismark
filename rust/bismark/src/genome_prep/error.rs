@@ -1,13 +1,15 @@
 //! Typed errors for `bismark-genome-preparation`.
 //!
-//! The binary's `main` maps any of these to exit code `1`; clap parse errors
-//! map to `2` (clap convention). None of the error *text* is part of the
-//! byte-identity gate (diagnostics are STDERR).
+//! The binary's `main` exits with [`GenomePrepError::exit_code`]: `128 + N` when an
+//! indexer was killed by signal N, else `1`; clap parse errors map to `2` (clap
+//! convention). None of the error *text* is part of the byte-identity gate
+//! (diagnostics are STDERR).
 
 use std::path::PathBuf;
 
 /// All errors raised by the genome-preparation pipeline.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GenomePrepError {
     /// Direct `std::io::Error` (reading FASTA, creating dirs, writing output).
     #[error("I/O error: {0}")]
@@ -63,6 +65,25 @@ pub enum GenomePrepError {
         dir: PathBuf,
     },
 
+    /// The external indexer was killed by signal `signal`: seen in its exit status, or as the
+    /// `bowtie2-build` wrapper's exit code `256 - signal` (`via_wrapper_code`).
+    #[non_exhaustive]
+    #[error(
+        "the indexer '{tool}' was killed by signal {signal} while building the index for {dir}{}{}",
+        wrapper_note(via_wrapper_code),
+        oom_note(signal)
+    )]
+    IndexerKilled {
+        /// Indexer binary name.
+        tool: String,
+        /// Folder whose index build was killed (the genome folder for bwa-mem3).
+        dir: PathBuf,
+        /// The signal number.
+        signal: i32,
+        /// The `bowtie2-build` wrapper's exit code, when the signal was read from it.
+        via_wrapper_code: Option<u8>,
+    },
+
     /// An I/O error on a named path.
     #[error("{}: {source}", path.display())]
     IoAt {
@@ -107,4 +128,81 @@ pub enum GenomePrepError {
         /// What went wrong.
         detail: String,
     },
+}
+
+impl GenomePrepError {
+    /// The process exit code: `128 + N` when an indexer was killed by signal N, else `1`.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::IndexerKilled { signal, .. } => {
+                crate::aligner::child_signal::signal_exit_code(*signal).unwrap_or(1)
+            }
+            _ => 1,
+        }
+    }
+}
+
+fn wrapper_note(code: &Option<u8>) -> String {
+    code.map(|c| format!(" (the bowtie2-build wrapper exited {c})"))
+        .unwrap_or_default()
+}
+
+fn oom_note(signal: &i32) -> &'static str {
+    if *signal == 9 {
+        crate::aligner::child_signal::OOM_HINT
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GenomePrepError;
+    use std::path::PathBuf;
+
+    fn killed(signal: i32) -> GenomePrepError {
+        GenomePrepError::IndexerKilled {
+            tool: "bowtie2-build".into(),
+            dir: PathBuf::from("/g/Bisulfite_Genome/CT_conversion"),
+            signal,
+            via_wrapper_code: None,
+        }
+    }
+
+    #[test]
+    fn exit_code_is_128_plus_a_valid_signal_else_1() {
+        assert_eq!(killed(9).exit_code(), 137);
+        assert_eq!(killed(15).exit_code(), 143);
+        assert_eq!(killed(127).exit_code(), 255);
+        for bad in [0, -9, 128, i32::MAX] {
+            assert_eq!(killed(bad).exit_code(), 1, "signal {bad}");
+        }
+        let failed = GenomePrepError::IndexerFailed {
+            tool: "bowtie2-build".into(),
+            dir: PathBuf::from("/g"),
+        };
+        assert_eq!(failed.exit_code(), 1);
+        assert_eq!(GenomePrepError::Validation("x".into()).exit_code(), 1);
+    }
+
+    #[test]
+    fn killed_message_names_the_wrapper_code_and_the_oom_hint() {
+        let e = GenomePrepError::IndexerKilled {
+            tool: "bowtie2-build".into(),
+            dir: PathBuf::from("/g/CT"),
+            signal: 9,
+            via_wrapper_code: Some(247),
+        };
+        assert_eq!(
+            e.to_string(),
+            "the indexer 'bowtie2-build' was killed by signal 9 while building the index for /g/CT \
+             (the bowtie2-build wrapper exited 247) (a kill by signal 9 usually means it ran out of memory)"
+        );
+        assert_eq!(
+            killed(15).to_string(),
+            "the indexer 'bowtie2-build' was killed by signal 15 while building the index for \
+             /g/Bisulfite_Genome/CT_conversion"
+        );
+    }
 }

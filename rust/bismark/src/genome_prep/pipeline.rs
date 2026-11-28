@@ -1,8 +1,9 @@
 //! Top-level orchestration: Step I (folders + discovery + early aligner-path
-//! validation) → Step II (conversion) → Step III (indexing) → Step IV (opt
-//! combined genome).
+//! validation) → Step II (conversion) → Step III (indexing), with the optional
+//! Step IV (combined genome) indexing alongside Step III.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::genome_prep::cli::{Aligner, Cli, ResolvedConfig};
 use crate::genome_prep::error::GenomePrepError;
@@ -61,7 +62,7 @@ pub fn run(cli: Cli) -> Result<(), GenomePrepError> {
     println!("C->T:\t{}", counts.ct);
     println!("G->A:\t{}", counts.ga);
 
-    // ── Step III — external indexer (concurrent CT/GA) ──
+    // ── Step III — external indexer (concurrent CT/GA); Step IV alongside it ──
     let bin = match explicit_bin {
         Some(p) => p,
         None => indexer::discover(config.aligner)?,
@@ -70,29 +71,26 @@ pub fn run(cli: Cli) -> Result<(), GenomePrepError> {
         "Bismark Genome Preparation - Step III: Launching the {} indexer",
         aligner_label(config.aligner)
     ));
-    indexer::run_both(
-        &bin,
-        config.aligner,
-        &ct_dir,
-        &ga_dir,
-        config.threads,
-        config.large_index,
-    )?;
-
-    // ── Step IV — optional combined genome (Bismark-Rust extension) ──
     if config.combined_genome {
         let combined_dir = config
             .genome_folder
             .join("Bisulfite_Genome")
             .join("Combined");
-        logger.note(
-            "Bismark Genome Preparation - building the combined CT+GA reference (--combined_genome)",
-        );
-        combined::build(
+        index_with_combined(
+            &config,
             &files,
+            &bin,
+            &ct_dir,
+            &ga_dir,
             &combined_dir,
+            &logger,
+        )?;
+    } else {
+        indexer::run_both(
             &bin,
             config.aligner,
+            &ct_dir,
+            &ga_dir,
             config.threads,
             config.large_index,
         )?;
@@ -102,6 +100,74 @@ pub fn run(cli: Cli) -> Result<(), GenomePrepError> {
         "\n=========================================\n\nGenome preparation complete. Enjoy!\n",
     );
     Ok(())
+}
+
+/// Threads for (each per-strand indexer, the combined indexer) when all three run at once.
+fn overlap_threads(threads: u32) -> (u32, u32) {
+    ((threads / 2).max(1), threads)
+}
+
+/// Steps III + IV with `--combined_genome`: the CT, GA and combined builds run at once.
+/// Each failure is printed as soon as it happens while another build is still running;
+/// returns the first kill, else the first error, in the order CT, GA, combined.
+fn index_with_combined(
+    config: &ResolvedConfig,
+    files: &[PathBuf],
+    bin: &Path,
+    ct_dir: &Path,
+    ga_dir: &Path,
+    combined_dir: &Path,
+    logger: &Logger,
+) -> Result<(), GenomePrepError> {
+    let (per_strand, combined_threads) = overlap_threads(config.threads);
+    logger.note(&format!(
+        "Bismark Genome Preparation - Step IV: building the combined CT+GA reference \
+         (--combined_genome) alongside Step III (threads: combined {combined_threads}, \
+         C->T {per_strand}, G->A {per_strand})"
+    ));
+    let running = AtomicUsize::new(3);
+    // Marks one build finished; prints its error now if another is still running.
+    let finish = |r: Result<(), GenomePrepError>| {
+        let still_running = running.fetch_sub(1, Ordering::SeqCst) > 1;
+        if let Err(e) = &r
+            && still_running
+        {
+            logger.note(&format!(
+                "error: {e} (waiting for the other indexers to finish)"
+            ));
+        }
+        (r, still_running)
+    };
+    let failed = |dir: &Path| GenomePrepError::IndexerFailed {
+        tool: config.aligner.binary_name().to_string(),
+        dir: dir.to_path_buf(),
+    };
+    let strand = |dir: &Path, basename: &str| {
+        indexer::run_one(
+            bin,
+            config.aligner,
+            dir,
+            basename,
+            per_strand,
+            config.large_index,
+        )
+    };
+    let results = std::thread::scope(|s| {
+        let ct = s.spawn(|| finish(strand(ct_dir, "BS_CT")));
+        let ga = s.spawn(|| finish(strand(ga_dir, "BS_GA")));
+        let combined = finish(combined::build(
+            files,
+            combined_dir,
+            bin,
+            config.aligner,
+            combined_threads,
+            config.large_index,
+        ));
+        let ct = ct.join().unwrap_or_else(|_| (Err(failed(ct_dir)), false));
+        let ga = ga.join().unwrap_or_else(|_| (Err(failed(ga_dir)), false));
+        [ct, ga, combined]
+    });
+    indexer::pick_error(results)
 }
 
 /// `--bwamem3`: the bwa-mem3 methylation index, then the genomic composition (optional).
@@ -147,4 +213,19 @@ fn run_bwamem3(
         "\n=========================================\n\nGenome preparation complete. Enjoy!\n",
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlap_threads;
+
+    #[test]
+    fn overlap_threads_halves_the_per_strand_share() {
+        assert_eq!(overlap_threads(1), (1, 1));
+        assert_eq!(overlap_threads(2), (1, 2));
+        assert_eq!(overlap_threads(3), (1, 3));
+        assert_eq!(overlap_threads(8), (4, 8));
+        assert_eq!(overlap_threads(9), (4, 9));
+        assert_eq!(overlap_threads(u32::MAX), (u32::MAX / 2, u32::MAX));
+    }
 }

@@ -5,11 +5,11 @@ description: Build the C-to-T and G-to-A converted genome and its indexes, or a 
 tags: [genome, index, bowtie2, hisat2, minimap2, bwa-mem3]
 page_id: prepare-a-genome
 subject_status: current
-updated: 2026-11-26
+updated: 2026-11-28
 sources:
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/cli.rs
-    commit: a96f6db
+    commit: cad133c
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/discovery.rs
     commit: dbd7c27
@@ -27,7 +27,7 @@ sources:
     commit: dbd7c27
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/pipeline.rs
-    commit: a96f6db
+    commit: cad133c
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/error.rs
     commit: dbd7c27
@@ -61,7 +61,7 @@ sources:
 
 ## What it writes
 
-Inside the genome folder (`create_tree` in `genome_prep/folders.rs`, `run_both` in `genome_prep/indexer.rs`):
+Inside the genome folder (`create_tree` in `genome_prep/folders.rs`, `run_both` in `genome_prep/indexer.rs`, `index_with_combined` in `genome_prep/pipeline.rs`):
 
 | Path | Content |
 |---|---|
@@ -69,7 +69,7 @@ Inside the genome folder (`create_tree` in `genome_prep/folders.rs`, `run_both` 
 | `Bisulfite_Genome/CT_conversion/BS_CT.*` | Index of the C→T genome (`BS_CT.mmi` for minimap2) |
 | `Bisulfite_Genome/GA_conversion/genome_mfa.GA_conversion.fa` | G→A converted genome |
 | `Bisulfite_Genome/GA_conversion/BS_GA.*` | Index of the G→A genome |
-| `Bisulfite_Genome/Combined/BS_combined.*` | Only with `--combined_genome`: one index of both copies, for `--combined_index` |
+| `Bisulfite_Genome/Combined/BS_combined.*` | Only with `--combined_genome`: one index of both copies, for `--combined_index`, built at the same time as the two others |
 | `genomic_nucleotide_frequencies.txt` | Only with `--genomic_composition` |
 
 If `Bisulfite_Genome/` already exists, the tool prints a warning and overwrites it.
@@ -78,11 +78,11 @@ If `Bisulfite_Genome/` already exists, the tool prints a warning and overwrites 
 
 | Option | Effect |
 |---|---|
-| `--parallel <n>` | Threads per indexer, 2 or more. The two indexers run at the same time, so `--parallel 4` uses 8 cores. Without it each indexer gets 1 thread. With `--bwamem3`: bwa-mem3's `-t`, 1 or more; without it bwa-mem3 picks its own count. |
+| `--parallel <n>` | Threads per indexer, 2 or more. The two indexers run at the same time, so `--parallel 4` uses 8 cores. Without it each indexer gets 1 thread. With `--combined_genome` a third indexer builds the combined index at the same time with `<n>` threads, and the C→T and G→A indexers get half as many each, at least 1 (`overlap_threads` in `genome_prep/pipeline.rs`); without `--parallel` the three get 1 thread each. With `--bwamem3`: bwa-mem3's `-t`, 1 or more; without it bwa-mem3 picks its own count. |
 | `--bowtie2` / `--hisat2` / `--minimap2` / `--bwamem3` | The indexer. Bowtie 2 is the default. Pick only one (`Cli::validate` in `genome_prep/cli.rs`). |
 | `--single_fasta` | One FASTA file per chromosome instead of one multi-FASTA. Not with `--minimap2`. |
 | `--large-index` | Forces a large Bowtie 2 / HISAT2 index. Not with `--minimap2`. |
-| `--combined_genome` | Also builds the combined index. |
+| `--combined_genome` | Also builds the combined index, at the same time as the C→T and G→A indexes, so peak memory is the sum of the three builds (`index_with_combined` in `genome_prep/pipeline.rs`). If one build fails, the others run to the end before the run stops. Not with `--minimap2`. |
 
 There is no SLAM-seq mode. The hidden `--slam` flag stops the run before the genome folder is read, with `--slam was removed in Bismark 3.5.0: the Bismark 3.x aligner has no SLAM-seq mode.` (`Cli::validate` in `genome_prep/cli.rs`).
 
@@ -119,9 +119,10 @@ The index is `<genome>/Bwamem3_Index/genome.fa.{amb,ann,pac,meth.amb,meth.ann,me
 ## Links
 
 - [usage/align-reads.md](align-reads.md): the next step.
-- [troubleshooting/errors.md](../troubleshooting/errors.md): what the aligner says when an index file is missing, and the bwa-mem3 index errors.
+- [troubleshooting/errors.md](../troubleshooting/errors.md): what the aligner says when an index file is missing, an indexer that fails, and the bwa-mem3 index errors.
 - [usage/align-taps-reads.md](align-taps-reads.md), [usage/align-5-base-reads.md](align-5-base-reads.md): the runs that use the bwa-mem3 index.
 
 ## Open questions
 
+- The peak memory of `--combined_genome` for a human genome comes from measurements, not from the code: about 26–29 GiB with Bowtie 2, at `--parallel 2` and at `--parallel 8` (`plans/11272026_genome-prep-combined-threads/`, not in the repo).
 - The time, memory and disk that a human genome needs come from measurements, not from the code. The log line in `stage_and_index` gives about 104 GB of RAM, and about 35 GB of free disk with `--meth-only` (up to 70 GB without).
