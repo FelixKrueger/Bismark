@@ -5,7 +5,7 @@ description: The messages that stop a run (including bwa-mem3, streamed-run and 
 tags: [troubleshooting, errors, bwa-mem3, streaming, output-names]
 page_id: errors
 subject_status: current
-updated: 2026-11-26
+updated: 2026-11-28
 sources:
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/error.rs
@@ -48,7 +48,7 @@ sources:
     commit: 3225cc7
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/cli.rs
-    commit: a96f6db
+    commit: c3f2730
 ---
 
 # Errors that stop a run
@@ -71,6 +71,7 @@ Each row gives the start of a message that stops a run, its cause in the code, a
 | `Please select a value for -p of 2 or more!` | `-p 1` | Drop `-p`, or use 2 or more |
 | `--slam is not supported: Bismark 3.x has no SLAM-seq mode.` | `bismark align --slam`; the hidden flag is checked before any other option (`reject_slam` in `aligner/config.rs`, called first by `run` in `aligner/mod.rs` and by `resolve`) | Drop `--slam` |
 | `--slam was removed in Bismark 3.5.0: the Bismark 3.x aligner has no SLAM-seq mode.` | `bismark prepare --slam`; the hidden flag is checked before the genome folder is read (`Cli::validate` in `genome_prep/cli.rs`) | Drop `--slam` |
+| `minimap2 mode does not work in conjunction with --combined_genome` | `bismark prepare --minimap2 --combined_genome`, checked before anything is written, because `bismark align --combined_index` does not support minimap2 (`Cli::validate` in `genome_prep/cli.rs`) | Drop `--combined_genome`, or build with Bowtie 2 or HISAT2: [usage/prepare-a-genome.md](../usage/prepare-a-genome.md) |
 | `<a> and <b> would both write their output to the name '<name>'` | Two aligner inputs (read 1 for paired-end) get the same output name, or `--basename` was given with more than one input (`reject_output_name_collision` in `aligner/config.rs`) | Rename one input, or run each with its own `--output_dir`; how outputs are named: [usage/align-reads.md](../usage/align-reads.md) |
 | `<a> and <b> would both write their mate-2 reads to '<file>'` | `--unmapped` or `--ambiguous` with two `-1`/`-2` pairs whose read-2 files have the same file name (`reject_output_name_collision` in `aligner/config.rs`) | Rename one read-2 file, or run each pair with its own `--output_dir` |
 | `bwa-mem3 index file <file> is missing` | A bwa-mem3 index file is missing (`check_bwamem3_index_files` in `aligner/config.rs`) | For `<genome>/Bwamem3_Index/`, rebuild it with `bismark prepare --bwamem3 <genome>`; for a hand-built index, rebuild it with `bwa-mem3 index --meth <genome.fa>` |
