@@ -52,8 +52,8 @@ pub fn version_string() -> String {
 /// meta-crate's `bismark_genome_preparation` bin (so `cargo install bismark`
 /// and `cargo install bismark-genome-preparation` behave identically). Parses
 /// the CLI, handles `--version` / `--man` (Perl alias for `--help`), then
-/// dispatches to [`run`]. Exit: `0` ok · `1` error (clap handles `2` parse
-/// errors before this).
+/// dispatches to [`run`]. Exit: `0` ok · `128 + N` when an indexer was killed by
+/// signal N · `1` any other error (clap handles `2` parse errors before this).
 #[must_use]
 pub fn run_main() -> std::process::ExitCode {
     run_from_args(std::env::args_os())
@@ -93,7 +93,7 @@ where
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            std::process::ExitCode::from(1)
+            std::process::ExitCode::from(e.exit_code())
         }
     }
 }

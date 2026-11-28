@@ -55,16 +55,24 @@ pub(crate) fn wrapper_signal(line: &str) -> Option<i32> {
     digits.parse().ok().filter(|s| (1..=127).contains(s))
 }
 
+/// Appended to the message for a kill by signal 9, the usual out-of-memory kill.
+pub(crate) const OOM_HINT: &str = " (a kill by signal 9 usually means it ran out of memory)";
+
+/// `128 + sig` for a signal in `1..=127`.
+pub(crate) fn signal_exit_code(sig: i32) -> Option<u8> {
+    if (1..=127).contains(&sig) {
+        u8::try_from(128 + sig).ok()
+    } else {
+        None
+    }
+}
+
 /// Exit code (128 + the first recorded signal, else 1) and root-cause line for a failed run.
 pub(crate) fn failure() -> (u8, Option<String>) {
     match first() {
         Some((sig, who)) => {
-            let oom = if sig == 9 {
-                " (a kill by signal 9 usually means it ran out of memory)"
-            } else {
-                ""
-            };
-            let code = u8::try_from(128 + sig).unwrap_or(255);
+            let oom = if sig == 9 { OOM_HINT } else { "" };
+            let code = signal_exit_code(sig).unwrap_or(255);
             (code, Some(format!("{who} was killed by signal {sig}{oom}")))
         }
         None => (1, None),
