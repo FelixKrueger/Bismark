@@ -1,7 +1,7 @@
 # Bismark Changelog
 
 
-## Bismark 3.5.1 (unreleased)
+## Bismark 3.5.1 (released 2026-11-28)
 
 ### bismark (aligner)
 
