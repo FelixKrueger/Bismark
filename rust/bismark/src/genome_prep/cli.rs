@@ -109,6 +109,7 @@ pub struct Cli {
 
     /// Bismark-Rust extension: ALSO build a single combined CT+GA reference +
     /// index (additive; default OFF).
+    /// Bowtie 2 / HISAT2 only; not with --minimap2.
     #[arg(long = "combined_genome")]
     pub combined_genome: bool,
 
@@ -212,7 +213,7 @@ impl Cli {
             _ => {}
         }
 
-        // minimap2 exclusions (Perl lines 154–177).
+        // minimap2 exclusions (Perl lines 154–177; --combined_genome is Rust-only).
         if aligner == Aligner::Minimap2 {
             if self.single_fasta {
                 return Err(GenomePrepError::Validation(
@@ -223,6 +224,14 @@ impl Cli {
             if self.large_index {
                 return Err(GenomePrepError::Validation(
                     "minimap2 mode does not work in conjunction with --large-index — please respecify"
+                        .to_string(),
+                ));
+            }
+            if self.combined_genome {
+                return Err(GenomePrepError::Validation(
+                    "minimap2 mode does not work in conjunction with --combined_genome, because \
+                     `bismark align --combined_index` does not support minimap2 (use Bowtie 2 or \
+                     HISAT2) — please respecify"
                         .to_string(),
                 ));
             }
@@ -328,6 +337,50 @@ mod tests {
                 matches!(c.validate(), Err(GenomePrepError::Validation(_))),
                 "expected error for --minimap2 {extra}"
             );
+        }
+    }
+
+    #[test]
+    fn minimap2_rejects_combined_genome() {
+        let d = tempdir().unwrap();
+        let g = d.path().to_str().unwrap();
+        let missing = d.path().join("no_such_folder");
+        let missing = missing.to_str().unwrap();
+        let err = |args: &[&str]| cli(args).validate().unwrap_err().to_string();
+        let is_combined_reject = |e: &str| {
+            e.contains("minimap2 mode")
+                && e.contains("--combined_genome")
+                && e.contains("--combined_index")
+        };
+        for args in [
+            &["--minimap2", "--combined_genome", g][..],
+            &["--mm2", "--combined_genome", g],
+            &["--minimap2", "--combined_genome", "--parallel", "1", g],
+            &["--minimap2", "--combined_genome", missing],
+        ] {
+            let e = err(args);
+            assert!(is_combined_reject(&e), "{args:?}: {e}");
+        }
+        let e = err(&["--slam", "--minimap2", "--combined_genome", g]);
+        assert!(e.contains(SLAM_REMOVED), "{e}");
+        let e = err(&["--minimap2", "--combined_genome"]);
+        assert!(e.contains("please specify a genome folder"), "{e}");
+        let e = err(&["--minimap2", "--hisat2", "--combined_genome", g]);
+        assert!(e.contains("more than one aligner"), "{e}");
+        for extra in ["--single_fasta", "--large-index"] {
+            let e = err(&["--minimap2", extra, "--combined_genome", g]);
+            assert!(e.contains(extra) && !e.contains("--combined_genome"), "{e}");
+        }
+        for (ok, want) in [
+            (&[][..], Aligner::Bowtie2),
+            (&["--bowtie2"][..], Aligner::Bowtie2),
+            (&["--hisat2"][..], Aligner::Hisat2),
+        ] {
+            let r = cli(&[ok, &["--combined_genome", g][..]].concat())
+                .validate()
+                .unwrap();
+            assert!(r.combined_genome, "{ok:?}");
+            assert_eq!(r.aligner, want, "{ok:?}");
         }
     }
 
