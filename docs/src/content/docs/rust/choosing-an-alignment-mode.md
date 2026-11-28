@@ -29,9 +29,9 @@ Pick your library row, then your priority:
 
 † `--combined_index_single_pass` is *not* decision-equivalent — see [Correctness](#correctness--concordance).
 
-:::note[The converted reads no longer touch the disk with Bowtie 2]
-Every Bismark run converts your reads in silico before aligning them. With Bowtie 2, on the
-**standard** per-strand modes and on `--combined_index` for directional and PBAT libraries, those
+:::note[The converted reads no longer touch the disk on most modes]
+Every Bismark run converts your reads in silico before aligning them. On the **standard** per-strand
+modes (Bowtie 2 and minimap2) and on `--combined_index` for directional and PBAT libraries, those
 converted reads are streamed straight into the aligner and are never written to `--temp_dir` — so the
 scratch they used to need (roughly the uncompressed size of your input, per converted set) is gone. The
 **non-directional `--combined_index` models write them as files**, which is worth weighing against the

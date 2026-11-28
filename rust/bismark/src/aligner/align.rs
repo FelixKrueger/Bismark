@@ -51,7 +51,8 @@ impl Orientation {
 pub struct Emitted {
     /// Primary records (pairs, for paired-end) in all.
     pub records: u64,
-    /// Of those, the ones the caller never advanced past.
+    /// Records the caller never advanced past; for paired-end this counts a leftover
+    /// secondary pair too.
     pub unconsumed: u64,
 }
 
@@ -1006,8 +1007,8 @@ impl PairedFileSamStream {
         Ok(())
     }
 
-    /// The 1-based pair the merge stopped at, if it did not consume the file (as
-    /// [`PairedAlignerStream::stopped_at`]).
+    /// The primary-pair count where the merge stopped, if it did not consume the file
+    /// (as [`PairedAlignerStream::stopped_at`]).
     pub fn stopped_at(&self) -> Option<u64> {
         self.current.is_some().then_some(self.records)
     }

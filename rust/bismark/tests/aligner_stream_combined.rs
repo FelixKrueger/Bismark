@@ -1,8 +1,9 @@
 //! Streaming the converted reads into the combined-index Bowtie 2 instance.
 //!
 //! The fake `bowtie2` behaves like the wrapper script (it runs an inner process and
-//! reports a signal death) and picks one behaviour per run. Each case runs streamed and
-//! with `--no_stream_converted` unless only the streamed path can detect it.
+//! reports a signal death) and picks its behaviour from the conversion it reads (C→T
+//! or G→A). Each case runs streamed and with `--no_stream_converted` unless only the
+//! streamed path can detect it.
 #![cfg(unix)]
 
 use std::fs;
@@ -81,6 +82,10 @@ fn se_inner(mode: &str, n: usize) -> String {
         "slurp" => format!(
             r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); ids[c++]=id }} END {{ for (i = 0; i < c; i++) print ids[i] {un} }}' "$u""#
         ),
+        "crawl" => format!(
+            r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); print id {un}; fflush(); system("sleep 1") }}' "$u""#
+        ),
+        "late_oom" => r#"sh -c 'head -n 40 "$0" > /dev/null; kill -9 $$' "$u""#.to_string(),
         "abort" => format!(
             r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); if (NR == 1) print id "\t0\tchr1_CT_converted\t1\t255\t6M\t*\t0\t0\tACGTAC\tFFFFFF"; else print id {un}; fflush(); system("sleep 1") }}' "$u""#
         ),
@@ -113,6 +118,10 @@ fn pe_inner(mode: &str, n: usize) -> String {
         "slurp" => format!(
             r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; ids[c++]=id }} END {{ while ((getline l < m2) > 0) {{}}; for (j = 0; j < c; j++) {{ id = ids[j]; {pair} }} }}' "$m1""#
         ),
+        "crawl" => format!(
+            r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; for (i = 0; i < 4; i++) getline l < m2; {pair}; fflush(); system("sleep 1") }}' "$m1""#
+        ),
+        "late_oom" => r#"sh -c 'head -n 40 "$0" > /dev/null; head -n 40 "$1" > /dev/null; kill -9 $$' "$m1" "$m2""#.to_string(),
         "abort" => format!(
             r#"awk 'NR%4==1 {{ {id}; if (NR == 1) {{ print id "/1\t99\tchr1_CT_converted\t1\t255\t6M\t=\t1\t6\tACGTAC\tFFFFFF"; print id "/2\t147\tchr1_CT_converted\t1\t255\t6M\t=\t1\t-6\tACGTAC\tFFFFFF" }} else {{ {pair} }}; fflush(); system("sleep 1") }}' "$m1""#
         ),
@@ -133,32 +142,45 @@ fn common_inner(mode: &str) -> String {
     }
 }
 
-/// A wrapper-like fake `bowtie2` that runs `mode`'s inner process and records its pid.
-fn make_fake_bowtie2(dir: &Path, mode: &str, n: usize, pids: &Path) {
-    let (se, pe) = if mode == "selfkill" {
-        ("kill -9 $$".to_string(), "kill -9 $$".to_string())
-    } else {
-        (se_inner(mode, n), pe_inner(mode, n))
-    };
+/// The inner process for one pass of the fake, by layout.
+fn inner(mode: &str, n: usize) -> (String, String) {
+    if mode == "selfkill" {
+        return ("kill -9 $$".to_string(), "kill -9 $$".to_string());
+    }
+    (se_inner(mode, n), pe_inner(mode, n))
+}
+
+/// A wrapper-like fake `bowtie2`: it runs `ct_mode` on C→T (and tagged) input and
+/// `ga_mode` on G→A input, and logs `start <pass> <index> <pid>` and `end <pass> <rc>`.
+fn make_fake_bowtie2(dir: &Path, ct_mode: &str, ga_mode: &str, n: usize, log: &Path) {
+    let (ct_se, ct_pe) = inner(ct_mode, n);
+    let (ga_se, ga_pe) = inner(ga_mode, n);
     let script = format!(
         r#"#!/bin/sh
 case "$*" in *--version*) echo "fake-bowtie2 version 2.5.5"; exit 0;; esac
-u=""; m1=""; m2=""; prev=""
+u=""; m1=""; m2=""; idx=""; prev=""
 for a in "$@"; do
   [ "$prev" = "-U" ] && u="$a"
   [ "$prev" = "-1" ] && m1="$a"
   [ "$prev" = "-2" ] && m2="$a"
+  [ "$prev" = "-x" ] && idx="$a"
   prev="$a"
 done
+case "$u$m1" in *_G_to_A*) pass=ga;; *) pass=ct;; esac
 printf '@HD\tVN:1.0\n'
-if [ -n "$u" ]; then
-  {se} &
+if [ -n "$u" ] && [ "$pass" = ga ]; then
+  {ga_se} &
+elif [ -n "$u" ]; then
+  {ct_se} &
+elif [ "$pass" = ga ]; then
+  {ga_pe} &
 else
-  {pe} &
+  {ct_pe} &
 fi
-echo $! >> "{pids}"
+echo "start $pass $idx $!" >> "{log}"
 wait $!
 rc=$?
+echo "end $pass $rc" >> "{log}"
 if [ $rc -gt 128 ]; then
   printf '(ERR): bowtie2-align died with signal %d (KILL) \n' $((rc - 128)) >&2
   exit 1
@@ -167,7 +189,7 @@ elif [ $rc -ne 0 ]; then
 fi
 exit $rc
 "#,
-        pids = pids.display()
+        log = log.display()
     );
     write_exec(&dir.join("bowtie2"), &script);
 }
@@ -178,7 +200,7 @@ struct Outcome {
     elapsed: Duration,
     temp_left: Vec<String>,
     streamed: bool,
-    pids: PathBuf,
+    log: String,
     _dirs: Vec<TempDir>,
 }
 
@@ -190,21 +212,27 @@ enum Layout {
 
 struct Run<'a> {
     mode: &'a str,
+    /// The G→A pass's mode, when it differs from `mode`.
+    ga_mode: Option<&'a str>,
     layout: Layout,
     n: usize,
     extra: &'a [&'a str],
-    /// Replace the read file(s) with this content (a truncated `.gz`, say).
+    /// Write the read file(s) as a `.gz` cut off halfway.
     gz_truncated: bool,
+    /// Name the first read with the reserved single-pass tag.
+    tag_collision: bool,
 }
 
 impl<'a> Run<'a> {
     fn new(mode: &'a str, layout: Layout, extra: &'a [&'a str]) -> Self {
         Run {
             mode,
+            ga_mode: None,
             layout,
             n: 50,
             extra,
             gz_truncated: false,
+            tag_collision: false,
         }
     }
 
@@ -214,11 +242,15 @@ impl<'a> Run<'a> {
         let work = TempDir::new().unwrap();
         let temp = TempDir::new().unwrap();
         make_genome(genome.path());
-        let pids = work.path().join("pids");
-        make_fake_bowtie2(bins.path(), self.mode, self.n, &pids);
+        let log = work.path().join("fake.log");
+        let ga_mode = self.ga_mode.unwrap_or(self.mode);
+        make_fake_bowtie2(bins.path(), self.mode, ga_mode, self.n, &log);
 
         let write = |name: &str| -> PathBuf {
-            let fq = fastq(self.n, self.mode.starts_with("k2"));
+            let mut fq = fastq(self.n, self.mode.starts_with("k2"));
+            if self.tag_collision {
+                fq = fq.replacen("@r0\n", "@r0__CT\n", 1);
+            }
             if self.gz_truncated {
                 use flate2::{Compression, write::GzEncoder};
                 use std::io::Write;
@@ -276,7 +308,7 @@ impl<'a> Run<'a> {
                     elapsed: start.elapsed(),
                     temp_left,
                     streamed: streamed(self.extra),
-                    pids,
+                    log: fs::read_to_string(&log).unwrap_or_default(),
                     _dirs: vec![genome, bins, work, temp],
                 };
             }
@@ -293,7 +325,10 @@ impl<'a> Run<'a> {
 
 impl Outcome {
     fn ctx(&self) -> String {
-        format!("exit {}, {:?}\n{}", self.code, self.elapsed, self.stderr)
+        format!(
+            "exit {}, {:?}\n{}\n-- fake log --\n{}",
+            self.code, self.elapsed, self.stderr, self.log
+        )
     }
 
     /// A streamed run leaves nothing in `--temp_dir`; a file run leaves no FIFO.
@@ -315,10 +350,12 @@ impl Outcome {
 
     /// Every inner aligner process the fake started has gone (or is a zombie).
     fn assert_children_gone(&self) {
-        let Ok(pids) = fs::read_to_string(&self.pids) else {
-            return; // the fake killed itself before starting one
-        };
-        for pid in pids.split_whitespace() {
+        for pid in self.log.lines().filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w.first() == Some(&"start"))
+                .then(|| w.last().copied())
+                .flatten()
+        }) {
             let gone = (0..40).any(|_| {
                 let out = Command::new("ps")
                     .args(["-o", "stat=", "-p", pid])
@@ -336,26 +373,53 @@ impl Outcome {
         }
     }
 
-    fn assert_streamed_banners(&self) {
-        assert!(
-            self.stderr.contains("Streaming") && self.stderr.contains("no temp file written"),
-            "the run must stream\n{}",
-            self.ctx()
-        );
-        assert!(
-            self.stderr
-                .contains("converted reads: streamed to the aligner through FIFOs"),
-            "{}",
-            self.ctx()
-        );
+    /// Every aligner instance was pointed at the combined index.
+    fn assert_combined_index(&self) {
+        for l in self.log.lines().filter(|l| l.starts_with("start")) {
+            assert!(l.contains("BS_combined"), "{l}\n{}", self.ctx());
+        }
     }
 
-    fn assert_file_banners(&self) {
-        assert!(
-            self.stderr.contains("Created") && self.stderr.contains("converted version"),
-            "the file arm must write its converted reads\n{}",
-            self.ctx()
-        );
+    fn assert_banners(&self) {
+        if self.streamed {
+            assert!(
+                self.stderr.contains("Streaming") && self.stderr.contains("no temp file written"),
+                "the run must stream\n{}",
+                self.ctx()
+            );
+            assert!(
+                self.stderr
+                    .contains("converted reads: streamed to the aligner through FIFOs"),
+                "{}",
+                self.ctx()
+            );
+        } else {
+            assert!(
+                self.stderr.contains("Created") && self.stderr.contains("version of"),
+                "the file arm must write its converted reads\n{}",
+                self.ctx()
+            );
+        }
+    }
+
+    /// A run that succeeded, said how it ran, and left nothing behind.
+    fn assert_success(&self) {
+        assert_eq!(self.code, 0, "{}", self.ctx());
+        self.assert_banners();
+        self.assert_combined_index();
+        self.assert_temp_clean();
+        self.assert_children_gone();
+    }
+
+    /// A run that failed with `code` promptly and left no child or FIFO behind.
+    fn assert_failure(&self, code: i32) {
+        assert_eq!(self.code, code, "{}", self.ctx());
+        assert!(self.elapsed < PROMPT, "{}", self.ctx());
+        if self.streamed {
+            assert!(self.stderr.contains("Streaming"), "{}", self.ctx());
+        }
+        self.assert_temp_clean();
+        self.assert_children_gone();
     }
 }
 
@@ -364,7 +428,7 @@ fn streamed(extra: &[&str]) -> bool {
 }
 
 fn assert_killed(o: &Outcome) {
-    assert_eq!(o.code, 137, "{}", o.ctx());
+    o.assert_failure(137);
     assert!(
         o.stderr.contains("error: Bowtie 2 was killed by signal 9"),
         "{}",
@@ -372,6 +436,7 @@ fn assert_killed(o: &Outcome) {
     );
 }
 
+/// The library and layout cells this file covers.
 fn layouts() -> [(Layout, &'static [&'static str]); 4] {
     [
         (Layout::Se, &[]),
@@ -385,62 +450,44 @@ fn with_mode<'a>(library: &'a [&'a str], mode: &'a [&'a str]) -> Vec<&'a str> {
     library.iter().chain(mode).copied().collect()
 }
 
-#[test]
-fn a_clean_run_streams_and_matches_the_file_arm() {
+/// Run `f` for every layout cell in both modes.
+fn each_cell(mut f: impl FnMut(Layout, &[&str])) {
     for (layout, library) in layouts() {
-        let s = Run::new("ok", layout, library).go();
-        assert_eq!(s.code, 0, "{}", s.ctx());
-        s.assert_streamed_banners();
-        s.assert_temp_clean();
-        let files_args = with_mode(library, &["--no_stream_converted"]);
-        let f = Run::new("ok", layout, &files_args).go();
-        assert_eq!(f.code, 0, "{}", f.ctx());
-        f.assert_file_banners();
-        f.assert_temp_clean();
+        for mode in MODES {
+            f(layout, &with_mode(library, mode));
+        }
     }
+}
+
+#[test]
+fn a_clean_run_streams_or_writes_files_as_asked() {
+    each_cell(|layout, extra| Run::new("ok", layout, extra).go().assert_success());
 }
 
 #[test]
 fn an_aligner_that_fails_before_reading_exits_1() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            let o = Run::new("fail", layout, &extra).go();
-            assert_eq!(o.code, 1, "{extra:?} {}", o.ctx());
-            assert!(o.elapsed < PROMPT, "{}", o.ctx());
-            o.assert_temp_clean();
-        }
-    }
+    each_cell(|layout, extra| Run::new("fail", layout, extra).go().assert_failure(1));
 }
 
 #[test]
 fn an_aligner_killed_by_signal_exits_137() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            for fake in ["oom", "selfkill"] {
-                let o = Run::new(fake, layout, &extra).go();
-                assert_killed(&o);
-                o.assert_temp_clean();
-            }
+    each_cell(|layout, extra| {
+        for fake in ["oom", "selfkill", "late_oom"] {
+            assert_killed(&Run::new(fake, layout, extra).go());
         }
-    }
+    });
 }
 
 #[test]
 fn misnamed_records_exit_1() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            let o = Run::new("misnamed", layout, &extra).go();
-            assert_eq!(o.code, 1, "{extra:?} {}", o.ctx());
-            assert!(o.stderr.contains("stop matching"), "{}", o.ctx());
-            if streamed(&extra) {
-                assert!(o.stderr.contains("--no_stream_converted"), "{}", o.ctx());
-            }
-            o.assert_temp_clean();
+    each_cell(|layout, extra| {
+        let o = Run::new("misnamed", layout, extra).go();
+        o.assert_failure(1);
+        assert!(o.stderr.contains("stop matching"), "{}", o.ctx());
+        if streamed(extra) {
+            assert!(o.stderr.contains("--no_stream_converted"), "{}", o.ctx());
         }
-    }
+    });
 }
 
 /// Only the streamed path counts what the aligner returns against what it was sent.
@@ -448,7 +495,7 @@ fn misnamed_records_exit_1() {
 fn an_aligner_that_returns_half_its_reads_fails_when_streamed() {
     for (layout, library) in layouts() {
         let o = Run::new("partial", layout, library).go();
-        assert_eq!(o.code, 1, "{}", o.ctx());
+        o.assert_failure(1);
         let unit = if matches!(layout, Layout::Pe) {
             "pairs"
         } else {
@@ -459,84 +506,64 @@ fn an_aligner_that_returns_half_its_reads_fails_when_streamed() {
             "{}",
             o.ctx()
         );
-        o.assert_temp_clean();
     }
 }
 
 #[test]
 fn an_aligner_that_writes_without_opening_its_input_does_not_stall() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            let mut run = Run::new("never_opens", layout, &extra);
-            run.n = 4000; // well past a 64 KiB pipe buffer of records
-            let o = run.go();
-            assert_eq!(o.code, 0, "{extra:?} {}", o.ctx());
-            o.assert_temp_clean();
-        }
-    }
+    each_cell(|layout, extra| {
+        let mut run = Run::new("never_opens", layout, extra);
+        run.n = 4000; // well past a 64 KiB pipe buffer of records
+        run.go().assert_success();
+    });
 }
 
 #[test]
 fn an_aligner_that_reads_everything_before_writing_does_not_stall() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            let mut run = Run::new("slurp", layout, &extra);
-            run.n = 40_000; // ~9 MB of FastQ, far past the channel and pipe slack
-            let o = run.go();
-            assert_eq!(o.code, 0, "{extra:?} {}", o.ctx());
-            o.assert_temp_clean();
-        }
-    }
+    each_cell(|layout, extra| {
+        let mut run = Run::new("slurp", layout, extra);
+        run.n = 40_000; // ~9 MB of FastQ, far past the channel and pipe slack
+        run.go().assert_success();
+    });
 }
 
 #[test]
 fn a_merge_error_kills_the_live_aligner() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            let o = Run::new("abort", layout, &extra).go();
-            assert_eq!(o.code, 1, "{extra:?} {}", o.ctx());
-            assert!(
-                o.stderr.contains("Failed to extract alignment score"),
-                "{}",
-                o.ctx()
-            );
-            assert!(o.elapsed < PROMPT, "{}", o.ctx());
-            o.assert_children_gone();
-            o.assert_temp_clean();
-        }
-    }
+    each_cell(|layout, extra| {
+        let o = Run::new("abort", layout, extra).go();
+        o.assert_failure(1);
+        assert!(
+            o.stderr.contains("Failed to extract alignment score"),
+            "{}",
+            o.ctx()
+        );
+    });
 }
 
 #[test]
-fn a_truncated_gzip_input_fails_without_stalling() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            let mut run = Run::new("ok", layout, &extra);
-            run.n = 20_000;
-            run.gz_truncated = true;
-            let o = run.go();
-            assert_eq!(o.code, 1, "{extra:?} {}", o.ctx());
-            o.assert_temp_clean();
-        }
-    }
+fn a_truncated_gzip_input_fails_on_the_input() {
+    each_cell(|layout, extra| {
+        let mut run = Run::new("ok", layout, extra);
+        run.n = 20_000;
+        run.gz_truncated = true;
+        let o = run.go();
+        o.assert_failure(1);
+        assert!(
+            o.stderr
+                .contains("error: I/O error: unexpected end of file"),
+            "the error must be the input's\n{}",
+            o.ctx()
+        );
+    });
 }
 
 #[test]
 fn an_empty_input_succeeds() {
-    for (layout, library) in layouts() {
-        for mode in MODES {
-            let extra = with_mode(library, mode);
-            let mut run = Run::new("ok", layout, &extra);
-            run.n = 0;
-            let o = run.go();
-            assert_eq!(o.code, 0, "{extra:?} {}", o.ctx());
-            o.assert_temp_clean();
-        }
-    }
+    each_cell(|layout, extra| {
+        let mut run = Run::new("ok", layout, extra);
+        run.n = 0;
+        run.go().assert_success();
+    });
 }
 
 /// Secondary records (`-k 2`) do not count towards what the aligner returned, so a
@@ -544,11 +571,9 @@ fn an_empty_input_succeeds() {
 #[test]
 fn secondary_alignments_do_not_hide_a_short_stream() {
     for layout in [Layout::Se, Layout::Pe] {
-        let ok = Run::new("k2", layout, &[]).go();
-        assert_eq!(ok.code, 0, "{}", ok.ctx());
-        ok.assert_streamed_banners();
+        Run::new("k2", layout, &[]).go().assert_success();
         let short = Run::new("k2_partial", layout, &[]).go();
-        assert_eq!(short.code, 1, "{}", short.ctx());
+        short.assert_failure(1);
         let unit = if matches!(layout, Layout::Pe) {
             "pairs"
         } else {
@@ -559,5 +584,31 @@ fn secondary_alignments_do_not_hide_a_short_stream() {
             "{}",
             short.ctx()
         );
+    }
+}
+
+/// The non-directional combined models still write their converted reads as files.
+#[test]
+fn the_non_directional_models_still_use_files() {
+    for model in [
+        &["--non_directional"][..],
+        &["--non_directional", "--combined_index_parallel"],
+        &["--non_directional", "--combined_index_single_pass"],
+    ] {
+        for layout in [Layout::Se, Layout::Pe] {
+            let o = Run::new("ok", layout, model).go();
+            assert_eq!(o.code, 0, "{model:?} {}", o.ctx());
+            assert!(
+                o.stderr
+                    .contains("converted reads: written to the temp dir as files")
+                    && o.stderr.contains(
+                        "non-directional combined-index models read the converted reads as files"
+                    )
+                    && o.stderr.contains("Created"),
+                "{model:?}\n{}",
+                o.ctx()
+            );
+            o.assert_combined_index();
+        }
     }
 }

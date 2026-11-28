@@ -8320,7 +8320,12 @@ fn assert_combined_fake_streams_identically(
         if files {
             assert!(stderr.contains("Created"), "{stderr}");
         } else {
-            assert!(stderr.contains("no temp file written"), "{stderr}");
+            assert!(
+                stderr.contains("Streaming")
+                    && stderr.contains("no temp file written")
+                    && stderr.contains("converted reads: streamed to the aligner through FIFOs"),
+                "{stderr}"
+            );
             let left: Vec<_> = fs::read_dir(temp.path()).unwrap().collect();
             assert!(left.is_empty(), "streamed run left {left:?}");
         }

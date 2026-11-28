@@ -4646,7 +4646,7 @@ fn run_se_combined_pbat(config: &RunConfig, reads: &[String]) -> Result<()> {
 /// `convert_se_files`), spawn ONE both-strands Bowtie 2 instance over the combined
 /// index with `-k 2`, and drive the single-pass classify→select→route per read
 /// with `select_fn` (`combined::select` directional / `combined::select_pbat` pbat).
-/// Returns the converted temp file(s) for cleanup.
+/// Returns the converted temp file(s) for cleanup; none when streaming.
 #[allow(clippy::too_many_arguments)]
 fn process_se_chunk_combined(
     config: &RunConfig,
@@ -4766,10 +4766,8 @@ fn with_streamed_conversion<T>(
     Ok(value)
 }
 
-/// Spawn, prime, merge and reap the single-end instances of a streamed combined
-/// chunk; instance `i` reads consumer `i`.
-///
-/// Returns `merge`'s value and what each instance emitted, as `(consumer, emitted)`.
+/// Spawn, prime, merge and reap a streamed combined chunk's single-end instances
+/// (instance `i` reads consumer `i`); returns `merge`'s value and `(consumer, emitted)`.
 fn run_se_streamed_combined<T, F>(
     config: &RunConfig,
     specs: &[InstanceSpec],
@@ -4999,7 +4997,7 @@ fn drive_merge_combined<S: SamStream>(
         // then-same-id `die`, merge.rs ~200): we drain the WHOLE contiguous same-
         // QNAME run in one pass, so a read's lines cannot reappear at the head after
         // we move on. A name desync instead leaves the stream unconsumed, which the
-        // caller's `check_merged` reports as on the faithful path (`--upto` is safe:
+        // caller reports (`check_merged`, or `finish_checked` when streaming; `--upto` is safe:
         // the converted input already stops at the same read). Output order/lockstep
         // rests on the same Bowtie 2 `--reorder`-under-`-p` invariant.
         let mut records: Vec<crate::aligner::align::SamRecord> = Vec::new();
@@ -7146,8 +7144,8 @@ fn run_pe_combined_pbat(config: &RunConfig, mates1: &[String], mates2: &[String]
 /// Convert R1 and R2 per the given `(k1, k2)` conversion kinds, spawn ONE both-strands
 /// Bowtie 2 instance over the combined index with `-k 2`, and drive the per-pair
 /// classify→select→route with the given `select_fn`. Returns the converted temp files
-/// for cleanup. Mirrors [`process_se_chunk_combined`] (also `SelectFn`-parametrized)
-/// doubled for two mates. The two single-stream PE library types pass:
+/// for cleanup (none when streaming). Mirrors [`process_se_chunk_combined`] (also
+/// `SelectFn`-parametrized) doubled for two mates. The two single-stream PE library types pass:
 /// - **directional**: `(Ct, Ga)` + [`combined::select_pe`] — `-1 C→T_R1 -2 G→A_R2` → OT/OB;
 /// - **pbat**: `(Ga, Ct)` + [`combined::select_pe_pbat`] — `-1 G→A_R1 -2 C→T_R2` → CTOT/CTOB.
 #[allow(clippy::too_many_arguments)]

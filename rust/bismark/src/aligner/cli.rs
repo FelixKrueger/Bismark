@@ -389,9 +389,9 @@ pub struct Cli {
     /// as files instead of streaming them to the aligner through named pipes (the
     /// default, which needs no temp disk space). The files are temporary: each is
     /// deleted once its input has been aligned. Output is byte-identical either way.
-    /// Runs that cannot stream (`--hisat2`, the non-directional combined-index models, `--rammap_subprocess`,
-    /// or a `--temp_dir` that cannot host a FIFO) fall back to files automatically and
-    /// say so.
+    /// Runs that cannot stream (`--hisat2`, the non-directional combined-index models,
+    /// `--rammap_subprocess`, or a `--temp_dir` that cannot host a FIFO) fall back to
+    /// files automatically and say so.
     #[arg(long = "no_stream_converted")]
     pub no_stream_converted: bool,
     /// Output base name (overrides the derived name).
