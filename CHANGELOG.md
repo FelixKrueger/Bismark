@@ -10,7 +10,7 @@
 
 ### bismark_genome_preparation
 
-- **`bismark prepare --combined_genome` builds the combined index at the same time as the C→T and G→A indexes, which cut a GRCh38 run with Bowtie 2 at `--parallel 8` from 69 to 45 min but raises peak memory from 16 to 26 GiB; the index files are unchanged ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN)).**
+- **`bismark prepare --combined_genome` builds the combined index at the same time as the C→T and G→A indexes, which cut a GRCh38 run with Bowtie 2 at `--parallel 8` from 69 to 45 min but raises peak memory from 16 to 26 GiB; the index files are unchanged ([#1302](https://github.com/FelixKrueger/Bismark/pull/1302)).**
 
 ## Bismark 3.5.0 (released 2026-11-26)
 
