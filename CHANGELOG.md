@@ -8,6 +8,10 @@
 - **`bismark align` exits 128 + N when an aligner is killed by signal N (137 for an out-of-memory kill), including through the `bowtie2`/`hisat2` wrapper scripts, and names the killed aligner; other failures still exit 1 ([#1300](https://github.com/FelixKrueger/Bismark/pull/1300)).**
 - **The combined-index report line and banner no longer call the mode experimental ([#1300](https://github.com/FelixKrueger/Bismark/pull/1300)).**
 
+### bismark_genome_preparation
+
+- **`bismark prepare --combined_genome` builds the combined index at the same time as the C→T and G→A indexes, which cut a GRCh38 run with Bowtie 2 at `--parallel 8` from 69 to 45 min but raises peak memory from 16 to 26 GiB; the index files are unchanged ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN)).**
+
 ## Bismark 3.5.0 (released 2026-11-26)
 
 ### bismark (aligner)

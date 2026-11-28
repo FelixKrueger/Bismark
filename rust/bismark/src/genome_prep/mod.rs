@@ -18,7 +18,8 @@
 //! 3. **Step III** — run the external indexer on each converted reference
 //!    (concurrently, mirroring Perl's `fork`).
 //! 4. **(opt) Step IV** — `--combined_genome`: also write a single combined
-//!    CT+GA reference + build a combined index (Bismark-Rust extension).
+//!    CT+GA reference + build a combined index (Bismark-Rust extension), at the
+//!    same time as Step III.
 //!
 //! `--bwamem3` replaces Steps II–IV with a bwa-mem3 methylation index of the
 //! unconverted genome (see [`bwamem3`]).
