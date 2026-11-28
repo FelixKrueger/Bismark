@@ -51,10 +51,13 @@ sources:
     commit: cad133c
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/pipeline.rs
-    commit: cad133c
+    commit: fafa53e
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/genome_prep/error.rs
-    commit: cad133c
+    commit: fafa53e
+  - repo: FelixKrueger/Bismark
+    path: rust/bismark/src/genome_prep/indexer.rs
+    commit: fafa53e
 ---
 
 # Errors that stop a run
@@ -78,7 +81,8 @@ Each row gives the start of a message that stops a run, its cause in the code, a
 | `--slam is not supported: Bismark 3.x has no SLAM-seq mode.` | `bismark align --slam`; the hidden flag is checked before any other option (`reject_slam` in `aligner/config.rs`, called first by `run` in `aligner/mod.rs` and by `resolve`) | Drop `--slam` |
 | `--slam was removed in Bismark 3.5.0: the Bismark 3.x aligner has no SLAM-seq mode.` | `bismark prepare --slam`; the hidden flag is checked before the genome folder is read (`Cli::validate` in `genome_prep/cli.rs`) | Drop `--slam` |
 | `minimap2 mode does not work in conjunction with --combined_genome` | `bismark prepare --minimap2 --combined_genome`, checked before anything is written, because `bismark align --combined_index` does not support minimap2 (`Cli::validate` in `genome_prep/cli.rs`) | Drop `--combined_genome`, or build with Bowtie 2 or HISAT2: [usage/prepare-a-genome.md](../usage/prepare-a-genome.md) |
-| `the indexer '<tool>' failed to build the index for <dir>` | `bismark prepare`: `bowtie2-build`, `hisat2-build` or `minimap2` exited non-zero or could not start (`IndexerFailed` in `genome_prep/error.rs`). With `--combined_genome` the C→T, G→A and combined builds run at once: a failure is printed with `(waiting for the other indexers to finish)` while another build still runs, and the run stops when all have finished (`index_with_combined` in `genome_prep/pipeline.rs`) | Read the indexer's own output above the message. A build killed for lack of memory needs more: with `--combined_genome` the three builds are in memory at once |
+| `the indexer '<tool>' failed to build the index for <dir>` | `bismark prepare`: `bowtie2-build`, `hisat2-build` or `minimap2` exited non-zero without being killed (next row), or could not start (`IndexerFailed` in `genome_prep/error.rs`); `prepare` exits 1. With `--combined_genome` the C→T, G→A and combined builds run at once: a failure is printed with `(waiting for the other indexers to finish)` while another build still runs, and the run stops when all have finished (`index_with_combined` in `genome_prep/pipeline.rs`) | Read the indexer's own output above the message |
+| `the indexer '<tool>' was killed by signal <N> while building the index for <dir>` | `bismark prepare`: `bowtie2-build`, `hisat2-build`, `minimap2` or `bwa-mem3 index` died of signal N (`IndexerKilled` in `genome_prep/error.rs`). The `bowtie2-build` wrapper reports that as exit code 256 − N, which is read as a signal for Bowtie 2 only (codes 225–254) and adds `(the bowtie2-build wrapper exited <code>)` (`killed_by` in `genome_prep/indexer.rs`). Signal 9 adds `(a kill by signal 9 usually means it ran out of memory)`. `prepare` exits 128 + N, 137 for signal 9 (`exit_code` in `genome_prep/error.rs`). When several builds fail, the kill is the last `error:` line and every other error is printed above it (`pick_error` in `genome_prep/indexer.rs`) | For signal 9, give the run more memory; with `--combined_genome` the three builds are in memory at once |
 | `<a> and <b> would both write their output to the name '<name>'` | Two aligner inputs (read 1 for paired-end) get the same output name, or `--basename` was given with more than one input (`reject_output_name_collision` in `aligner/config.rs`) | Rename one input, or run each with its own `--output_dir`; how outputs are named: [usage/align-reads.md](../usage/align-reads.md) |
 | `<a> and <b> would both write their mate-2 reads to '<file>'` | `--unmapped` or `--ambiguous` with two `-1`/`-2` pairs whose read-2 files have the same file name (`reject_output_name_collision` in `aligner/config.rs`) | Rename one read-2 file, or run each pair with its own `--output_dir` |
 | `bwa-mem3 index file <file> is missing` | A bwa-mem3 index file is missing (`check_bwamem3_index_files` in `aligner/config.rs`) | For `<genome>/Bwamem3_Index/`, rebuild it with `bismark prepare --bwamem3 <genome>`; for a hand-built index, rebuild it with `bwa-mem3 index --meth <genome.fa>` |
