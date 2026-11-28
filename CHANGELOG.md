@@ -11,6 +11,7 @@
 ### bismark_genome_preparation
 
 - **Breaking: `bismark prepare --minimap2 --combined_genome` now stops with an error before writing anything, since `bismark align --combined_index` does not support minimap2 ([#1301](https://github.com/FelixKrueger/Bismark/pull/1301)).**
+- **`bismark prepare --combined_genome` builds the combined index at the same time as the C→T and G→A indexes, which cut a GRCh38 run with Bowtie 2 at `--parallel 8` from 69 to 45 min but raises peak memory from 16 to 26 GiB; the index files are unchanged ([#1302](https://github.com/FelixKrueger/Bismark/pull/1302)).**
 
 ## Bismark 3.5.0 (released 2026-11-26)
 

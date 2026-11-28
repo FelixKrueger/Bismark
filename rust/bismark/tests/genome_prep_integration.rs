@@ -663,3 +663,328 @@ fn perl_vs_rust_prepare_subcommand() {
         assert_eq!(p, r, "byte mismatch vs Perl in {sub} (bismark prepare)");
     }
 }
+
+// ── --combined_genome: the three indexers run at once ──
+
+/// A fake indexer named `tool` that appends its argv to `argv.log` in its working
+/// directory, then honours `FAKE_FAIL_DIRS`, `FAKE_RENDEZVOUS` and `FAKE_SLEEP`
+/// before writing `done` and printing `fake <dir> done` to stderr.
+fn fake_logging_indexer_dir(parent: &Path, tool: &str) -> PathBuf {
+    let bin = parent.join("fakebin_logging");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join(tool);
+    fs::write(
+        &script,
+        br#"#!/bin/sh
+echo "$*" >> argv.log
+d=$(basename "$(pwd -P)")
+case " $FAKE_FAIL_DIRS " in
+  *" $d "*) exit 1 ;;
+esac
+if [ -n "$FAKE_RENDEZVOUS" ]; then
+  : > started
+  i=0
+  while [ ! -e ../CT_conversion/started ] || [ ! -e ../GA_conversion/started ] || [ ! -e ../Combined/started ]; do
+    i=$((i + 1))
+    [ "$i" -gt 600 ] && exit 1
+    sleep 0.1
+  done
+fi
+sleep "${FAKE_SLEEP:-0}"
+: > done
+echo "fake $d done" >&2
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+/// A two-chromosome genome folder under `parent`.
+fn small_genome(parent: &Path) -> PathBuf {
+    let genome = parent.join("genome");
+    fs::create_dir_all(&genome).unwrap();
+    fs::write(genome.join("g.fa"), b">chr1\nACGTACGT\n>chr2\nGGCCTTAA\n").unwrap();
+    genome
+}
+
+/// One indexer call parsed from `argv.log`: (thread count, index basename).
+fn logged_call(dir: &Path) -> (u32, String) {
+    let log = fs::read_to_string(dir.join("argv.log"))
+        .unwrap_or_else(|e| panic!("no argv.log in {}: {e}", dir.display()));
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected one call in {}: {log:?}",
+        dir.display()
+    );
+    let toks: Vec<&str> = lines[0].split_whitespace().collect();
+    let after = |flag: &str| {
+        let i = toks.iter().position(|t| *t == flag).unwrap_or_else(|| {
+            panic!("{flag} missing in {:?}", lines[0]);
+        });
+        toks[i + 1]
+    };
+    // `--threads N [--large-index] -f <fasta list> <basename>`
+    (
+        after("--threads").parse().unwrap(),
+        toks.last().unwrap().to_string(),
+    )
+}
+
+fn run_prepare(
+    genome: &Path,
+    bin: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = Command::cargo_bin("bismark_genome_preparation").unwrap();
+    cmd.env("BISMARK_BIN", bin)
+        .env_remove("FAKE_FAIL_DIRS")
+        .env_remove("FAKE_RENDEZVOUS")
+        .env_remove("FAKE_SLEEP");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args).arg(genome).output().unwrap()
+}
+
+#[test]
+fn combined_genome_splits_threads_bowtie2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "4"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")), (2, "BS_CT".into()));
+    assert_eq!(logged_call(&bg.join("GA_conversion")), (2, "BS_GA".into()));
+    assert_eq!(logged_call(&bg.join("Combined")), (4, "BS_combined".into()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("(threads: combined 4, C->T 2, G->A 2)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn without_combined_genome_each_indexer_gets_parallel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(&genome, &bin, &["--parallel", "4"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")), (4, "BS_CT".into()));
+    assert_eq!(logged_call(&bg.join("GA_conversion")), (4, "BS_GA".into()));
+    assert!(!bg.join("Combined").exists());
+}
+
+#[test]
+fn combined_genome_default_runs_three_single_threaded_indexers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(&genome, &bin, &["--combined_genome"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")).0, 1);
+    assert_eq!(logged_call(&bg.join("GA_conversion")).0, 1);
+    assert_eq!(logged_call(&bg.join("Combined")).0, 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("(threads: combined 1, C->T 1, G->A 1)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn combined_genome_splits_threads_hisat2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "hisat2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--hisat2", "--combined_genome", "--parallel", "2"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert_eq!(logged_call(&bg.join("CT_conversion")), (1, "BS_CT".into()));
+    assert_eq!(logged_call(&bg.join("GA_conversion")), (1, "BS_GA".into()));
+    assert_eq!(logged_call(&bg.join("Combined")), (2, "BS_combined".into()));
+}
+
+/// Each fake waits until all three have started, so this passes only if they run at once.
+#[test]
+fn combined_genome_indexers_run_concurrently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_RENDEZVOUS", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    for d in ["CT_conversion", "GA_conversion", "Combined"] {
+        assert!(bg.join(d).join("done").exists(), "{d} did not finish");
+    }
+}
+
+#[test]
+fn combined_indexer_failure_waits_for_the_per_strand_indexers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_FAIL_DIRS", "Combined"), ("FAKE_SLEEP", "1")],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Bisulfite_Genome/Combined (waiting for the other indexers to finish)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("failed to build the index for "),
+        "{stderr}"
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert!(bg.join("CT_conversion/done").exists());
+    assert!(bg.join("GA_conversion/done").exists());
+}
+
+#[test]
+fn per_strand_indexer_failure_waits_for_the_combined_indexer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_FAIL_DIRS", "CT_conversion"), ("FAKE_SLEEP", "1")],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .contains("Bisulfite_Genome/CT_conversion (waiting for the other indexers to finish)"),
+        "{stderr}"
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert!(bg.join("Combined/done").exists());
+    assert!(bg.join("GA_conversion/done").exists());
+}
+
+#[test]
+fn combined_fasta_write_failure_waits_for_the_per_strand_indexers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    // A directory where the combined FASTA goes makes its write fail.
+    fs::create_dir_all(genome.join("Bisulfite_Genome/Combined/genome_mfa.combined.fa")).unwrap();
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_SLEEP", "1")],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Is a directory")
+            && stderr.contains("(waiting for the other indexers to finish)"),
+        "{stderr}"
+    );
+    let bg = genome.join("Bisulfite_Genome");
+    assert!(bg.join("CT_conversion/done").exists());
+    assert!(bg.join("GA_conversion/done").exists());
+    assert!(!bg.join("Combined/argv.log").exists());
+}
+
+/// The C->T failure is printed before the still-running G->A build finishes.
+#[test]
+fn per_strand_failure_is_reported_before_the_other_builds_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[("FAKE_FAIL_DIRS", "CT_conversion"), ("FAKE_SLEEP", "2")],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let note = stderr
+        .find("CT_conversion (waiting for the other indexers to finish)")
+        .unwrap_or_else(|| panic!("no early note: {stderr}"));
+    let ga_done = stderr
+        .find("fake GA_conversion done")
+        .unwrap_or_else(|| panic!("GA did not finish: {stderr}"));
+    assert!(note < ga_done, "{stderr}");
+}
+
+/// When both sides fail, the C->T error is the one returned and the combined one is still shown.
+#[test]
+fn both_sides_failing_returns_the_per_strand_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let genome = small_genome(tmp.path());
+    let bin = fake_logging_indexer_dir(tmp.path(), "bowtie2-build");
+    let out = run_prepare(
+        &genome,
+        &bin,
+        &["--combined_genome", "--parallel", "2"],
+        &[
+            ("FAKE_FAIL_DIRS", "CT_conversion Combined"),
+            ("FAKE_SLEEP", "1"),
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Bisulfite_Genome/Combined"), "{stderr}");
+    let last = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap();
+    assert!(
+        last.starts_with("error: ") && last.ends_with("Bisulfite_Genome/CT_conversion"),
+        "{stderr}"
+    );
+    assert!(genome.join("Bisulfite_Genome/GA_conversion/done").exists());
+}

@@ -84,9 +84,12 @@ pub struct Cli {
     #[arg(long = "path_to_aligner")]
     pub path_to_aligner: Option<PathBuf>,
 
-    /// Threads per indexing process (≥ 2). Bowtie 2, HISAT2 and minimap2 run two indexers
-    /// concurrently, so `--parallel 4` uses 8 cores total. With --bwamem3 it is bwa-mem3's `-t`
-    /// (≥ 1; default: all cores).
+    /// Threads per indexer; the value must be 2 or more. Bowtie 2, HISAT2 and minimap2 run the
+    /// C->T and G->A indexers concurrently, so `--parallel 4` uses 8 cores. With
+    /// --combined_genome (Bowtie 2 / HISAT2) a third indexer builds the combined index at the same
+    /// time with the `--parallel` value as its thread count, and the C->T and G->A indexers get
+    /// half of it each (at least 1). With --bwamem3 it is bwa-mem3's `-t` (≥ 1; default: all
+    /// cores).
     #[arg(long)]
     pub parallel: Option<u32>,
 
@@ -107,8 +110,9 @@ pub struct Cli {
     #[arg(long = "genomic_composition")]
     pub genomic_composition: bool,
 
-    /// Bismark-Rust extension: ALSO build a single combined CT+GA reference +
-    /// index (additive; default OFF).
+    /// Bismark-Rust extension: also build a single combined CT+GA reference + index,
+    /// at the same time as the C->T and G->A indexes, so peak memory is the sum of the
+    /// three (default OFF).
     /// Bowtie 2 / HISAT2 only; not with --minimap2.
     #[arg(long = "combined_genome")]
     pub combined_genome: bool,
@@ -135,7 +139,8 @@ pub struct ResolvedConfig {
     pub aligner: Aligner,
     /// Optional explicit indexer directory (validated early in Step I).
     pub path_to_aligner: Option<PathBuf>,
-    /// Threads passed to the indexer (always emitted; `parallel.unwrap_or(1)`).
+    /// Indexer threads (always emitted; `parallel.unwrap_or(1)`): each C->T/G->A indexer's,
+    /// or with `--combined_genome` the combined indexer's, the other two getting half.
     pub threads: u32,
     /// `--parallel` as given; bwa-mem3 gets `-t` only when it is set.
     pub parallel: Option<u32>,

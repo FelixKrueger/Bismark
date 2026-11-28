@@ -266,10 +266,10 @@ pub fn convert_split(
 
 /// **Combined reference (Bismark-Rust extension).** Write a single FASTA = the
 /// CT-converted records of all files (glob order), then the GA-converted
-/// records of all files. Built directly from the converted stream, so it is
-/// well-defined in both MFA and `--single_fasta` modes. A `\n` separates the
-/// two halves when the last file ends without one. No uniqueness re-check
-/// (already validated by [`convert_split`]).
+/// records of all files, converted again from the input files (it reads no
+/// Step II output), so it is well-defined in both MFA and `--single_fasta`
+/// modes. A `\n` separates the two halves when the last file ends without one.
+/// No uniqueness re-check (already validated by [`convert_split`]).
 pub fn write_combined(files: &[PathBuf], combined_path: &Path) -> Result<(), GenomePrepError> {
     let mut w = BufWriter::new(File::create(combined_path)?);
     let mut buf = Vec::new();
