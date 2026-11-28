@@ -65,6 +65,19 @@ fn is_primary_flag(flag: u16) -> bool {
     flag & 0x900 == 0
 }
 
+/// [`is_primary`] for a pair; both mates share the flag bit.
+fn is_primary_pair(p: &SamPair) -> bool {
+    is_primary(&p.read1)
+}
+
+/// Whether a raw SAM line is a primary record (a line with no parsable FLAG counts).
+fn is_primary_line(line: &[u8]) -> bool {
+    line.split(|&b| b == b'\t')
+        .nth(1)
+        .and_then(|f| std::str::from_utf8(f).ok()?.parse::<u16>().ok())
+        .is_none_or(is_primary_flag)
+}
+
 /// A parsed SAM alignment line (the fields Phase 4's scoring needs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SamRecord {
@@ -436,12 +449,7 @@ impl AlignerStream {
     /// the caller stopped early (Phase-4 early-stop). Non-zero exit → error
     /// (an intentional fail-closed deviation from Perl's fail-open pipe close).
     pub fn finish(mut self) -> Result<Emitted> {
-        let drained = drain_lines(&mut self.reader, |line| {
-            line.split(|&b| b == b'\t')
-                .nth(1)
-                .and_then(|f| std::str::from_utf8(f).ok()?.parse::<u16>().ok())
-                .is_none_or(is_primary_flag)
-        })?;
+        let drained = drain_lines(&mut self.reader, is_primary_line)?;
         let status = self.child.wait()?;
         self.finished = true;
         self.relay.finish();
@@ -728,7 +736,7 @@ pub struct PairedAlignerStream {
     reader: BufReader<ChildStdout>,
     current: Option<SamPair>,
     finished: bool,
-    /// Pairs read so far.
+    /// Primary pairs read so far.
     records: u64,
     /// The backend, for aligner-aware error messages (never-silent: a HISAT2 failure
     /// must not report "Bowtie 2").
@@ -762,7 +770,7 @@ impl UnprimedPairedAlignerStream {
         } else {
             Some(SamPair::from_lines(&line1, &line2)?)
         };
-        self.0.records = u64::from(self.0.current.is_some());
+        self.0.records = u64::from(self.0.current.as_ref().is_some_and(is_primary_pair));
         Ok(self.0)
     }
 }
@@ -853,13 +861,13 @@ impl PairedAlignerStream {
         } else {
             Some(SamPair::from_lines(&line1, &line2)?)
         };
-        self.records += u64::from(self.current.is_some());
+        self.records += u64::from(self.current.as_ref().is_some_and(is_primary_pair));
         Ok(())
     }
 
     /// Drain remaining stdout, reap the child, check exit status (as [`AlignerStream::finish`]).
     pub fn finish(mut self) -> Result<Emitted> {
-        let drained = drain_lines(&mut self.reader, |_| true)? / 2;
+        let drained = drain_lines(&mut self.reader, is_primary_line)? / 2;
         let status = self.child.wait()?;
         self.finished = true;
         self.relay.finish();
@@ -901,7 +909,7 @@ impl PairedAlignerStream {
         self.failure()
     }
 
-    /// The 1-based pair the merge stopped at, if it did not consume the stream.
+    /// The primary-pair count where the merge stopped, if it did not consume the stream.
     pub fn stopped_at(&self) -> Option<u64> {
         self.current.is_some().then_some(self.records)
     }
@@ -928,7 +936,7 @@ impl Drop for PairedAlignerStream {
 pub struct PairedFileSamStream {
     reader: BufReader<noodles_bgzf::io::Reader<File>>,
     current: Option<SamPair>,
-    /// Pairs read so far (as [`PairedAlignerStream`]).
+    /// Primary pairs read so far (as [`PairedAlignerStream`]).
     records: u64,
 }
 
@@ -966,7 +974,7 @@ impl PairedFileSamStream {
             };
         };
         Ok(PairedFileSamStream {
-            records: u64::from(current.is_some()),
+            records: u64::from(current.as_ref().is_some_and(is_primary_pair)),
             reader,
             current,
         })
@@ -994,7 +1002,7 @@ impl PairedFileSamStream {
         } else {
             Some(SamPair::from_lines(&line1, &line2)?)
         };
-        self.records += u64::from(self.current.is_some());
+        self.records += u64::from(self.current.as_ref().is_some_and(is_primary_pair));
         Ok(())
     }
 
@@ -1844,6 +1852,49 @@ mod tests {
             a/2\\t147\\tchr1_CT_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\tAS:i:0\\tMD:Z:4\\n'";
         let (_d, mut s) = spawn_fake_pe(body);
         assert_eq!(s.stopped_at(), Some(1));
+        s.advance_pair().unwrap();
+        assert_eq!(s.stopped_at(), None);
+        s.finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pe_finish_counts_primary_pairs_only() {
+        let body = "printf 'a/1\\t99\\tchr1_CT_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t147\\tchr1_CT_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n\
+            a/1\\t355\\tchr1_GA_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t403\\tchr1_GA_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n\
+            b/1\\t77\\t*\\t0\\t0\\t*\\t*\\t0\\t0\\tACGT\\tIIII\\n\
+            b/2\\t141\\t*\\t0\\t0\\t*\\t*\\t0\\t0\\tACGT\\tIIII\\n\
+            b/1\\t355\\tchr1_GA_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            b/2\\t403\\tchr1_GA_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n'";
+        let (_d, mut s) = spawn_fake_pe(body);
+        s.advance_pair().unwrap(); // onto a's secondary pair
+        s.advance_pair().unwrap(); // onto b's primary pair, left unconsumed
+        assert_eq!(
+            s.finish().unwrap(),
+            Emitted {
+                records: 2,
+                unconsumed: 1
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pe_stopped_at_flags_a_secondary_pair_left_over() {
+        let body = "printf 'a/1\\t99\\tchr1_CT_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t147\\tchr1_CT_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n\
+            a/1\\t355\\tchr1_GA_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t403\\tchr1_GA_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n'";
+        let (_d, mut s) = spawn_fake_pe(body);
+        assert_eq!(s.stopped_at(), Some(1));
+        s.advance_pair().unwrap();
+        assert_eq!(
+            s.stopped_at(),
+            Some(1),
+            "a leftover secondary pair is still unconsumed"
+        );
         s.advance_pair().unwrap();
         assert_eq!(s.stopped_at(), None);
         s.finish().unwrap();

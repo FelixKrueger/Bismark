@@ -4658,6 +4658,11 @@ fn process_se_chunk_combined(
     sinks: &mut Sinks,
     counters: &mut Counters,
 ) -> Result<Vec<convert::ConvertedReads>> {
+    if config.stream_converted.enabled {
+        return process_se_chunk_combined_streamed(
+            config, genome, refid, input, opts, select_fn, sinks, counters,
+        );
+    }
     let bt2 = &config.detected_aligner.path;
     let read_file = input.to_string_lossy();
     // One converted temp file: directional C→T or pbat G→A (per config.library).
@@ -4670,16 +4675,7 @@ fn process_se_chunk_combined(
             cr.count
         );
     }
-    let combined_basename = config
-        .genome
-        .combined_index_basename
-        .as_ref()
-        .ok_or_else(|| {
-            AlignerError::Validation(
-                "internal error: --combined_index reached alignment without a combined index"
-                    .into(),
-            )
-        })?;
+    let combined_basename = combined_basename(config)?;
     // `-k 2` so the cross-sub-genome runner-up is visible to the classifier
     // (PLAN §3.4); `Orientation::Both` emits no `--norc`/`--nofw`. One instance.
     // Same option string the report header advertises (`combined_aligner_options`).
@@ -4709,6 +4705,206 @@ fn process_se_chunk_combined(
     )?;
     stream.finish()?;
     Ok(converted)
+}
+
+/// The combined index basename, which `resolve` guarantees for a combined-index run.
+fn combined_basename(config: &RunConfig) -> Result<&Path> {
+    config
+        .genome
+        .combined_index_basename
+        .as_deref()
+        .ok_or_else(|| {
+            AlignerError::Validation(
+                "internal error: --combined_index reached alignment without a combined index"
+                    .into(),
+            )
+        })
+}
+
+/// One both-strands aligner instance of a streamed combined-index chunk.
+struct InstanceSpec<'a> {
+    options: &'a str,
+    index: &'a Path,
+}
+
+/// Stream `sources` to the instances `run` drives: start the conversion, announce
+/// each source, and check what every instance returned against what it was sent.
+fn with_streamed_conversion<T>(
+    config: &RunConfig,
+    opts: &convert::ConvertOptions,
+    sources: &[stream::ConvSource],
+    demands: &[usize],
+    paired: bool,
+    run: impl FnOnce(&stream::StreamedConversion) -> Result<(T, Vec<(usize, Emitted)>)>,
+) -> Result<T> {
+    let fasta = matches!(config.format, ReadFormat::FastA);
+    let streamed =
+        stream::StreamedConversion::start(&config.output.temp_dir, fasta, opts, sources, demands)?;
+    for (i, source) in sources.iter().enumerate() {
+        eprintln!(
+            "Streaming {} converted version of {} to {} aligner instance(s)",
+            conv_label_for(source.kind),
+            source.input.display(),
+            demands.iter().filter(|&&d| d == i).count(),
+        );
+    }
+    // `run` reaps every child before it returns, so `streamed` outlives them.
+    let (value, returned) = match run(&streamed) {
+        Ok(ran) => ran,
+        Err(e) => return Err(streamed.input_failure().unwrap_or(e)),
+    };
+    for (source, count) in sources
+        .iter()
+        .zip(streamed.finish_checked(&returned, paired)?)
+    {
+        eprintln!(
+            "Streamed {} converted version of {} ({count} sequences, no temp file written)",
+            conv_label_for(source.kind),
+            source.input.display(),
+        );
+    }
+    Ok(value)
+}
+
+/// Spawn, prime, merge and reap the single-end instances of a streamed combined
+/// chunk; instance `i` reads consumer `i`.
+///
+/// Returns `merge`'s value and what each instance emitted, as `(consumer, emitted)`.
+fn run_se_streamed_combined<T, F>(
+    config: &RunConfig,
+    specs: &[InstanceSpec],
+    streamed: &stream::StreamedConversion,
+    merge: F,
+) -> Result<(T, Vec<(usize, Emitted)>)>
+where
+    F: FnOnce(&mut [AlignerStream]) -> Result<T>,
+{
+    let bin = &config.detected_aligner.path;
+    let mut unprimed = Vec::with_capacity(specs.len());
+    for (consumer, spec) in specs.iter().enumerate() {
+        unprimed.push(AlignerStream::spawn_unprimed(
+            config.aligner,
+            bin,
+            spec.options,
+            Orientation::Both,
+            spec.index,
+            streamed.path(consumer),
+        )?);
+    }
+    let mut streams = Vec::with_capacity(unprimed.len());
+    for u in unprimed {
+        streams.push(u.prime()?);
+    }
+    let emitted: Vec<bool> = streams.iter().map(|s| s.current().is_some()).collect();
+    streamed.await_readers(|c| emitted[c], |c| streams[c].try_wait())?;
+    let value = match merge(&mut streams) {
+        Ok(value) => value,
+        Err(e) => {
+            return Err(streams.iter_mut().find_map(|s| s.failure()).map_or(e, |f| {
+                stream::with_wrapper_hint(f, streamed.gzipped(), false)
+            }));
+        }
+    };
+    let emitted = finish_concurrently(streams, AlignerStream::finish)
+        .map_err(|e| stream::with_wrapper_hint(e, streamed.gzipped(), false))?;
+    Ok((value, emitted.into_iter().enumerate().collect()))
+}
+
+/// [`run_se_streamed_combined`] for paired-end instances; instance `i` reads
+/// consumers `2i` (`-1`) and `2i + 1` (`-2`).
+fn run_pe_streamed_combined<T, F>(
+    config: &RunConfig,
+    specs: &[InstanceSpec],
+    streamed: &stream::StreamedConversion,
+    merge: F,
+) -> Result<(T, Vec<(usize, Emitted)>)>
+where
+    F: FnOnce(&mut [PairedAlignerStream]) -> Result<T>,
+{
+    let bin = &config.detected_aligner.path;
+    let mut unprimed = Vec::with_capacity(specs.len());
+    for (i, spec) in specs.iter().enumerate() {
+        unprimed.push(PairedAlignerStream::spawn_unprimed(
+            config.aligner,
+            bin,
+            spec.options,
+            Orientation::Both,
+            spec.index,
+            streamed.path(2 * i),
+            streamed.path(2 * i + 1),
+        )?);
+    }
+    let mut streams = Vec::with_capacity(unprimed.len());
+    for u in unprimed {
+        streams.push(u.prime()?);
+    }
+    let emitted: Vec<bool> = streams.iter().map(|s| s.current_pair().is_some()).collect();
+    streamed.await_readers(|c| emitted[c / 2], |c| streams[c / 2].try_wait())?;
+    let value = match merge(&mut streams) {
+        Ok(value) => value,
+        Err(e) => {
+            return Err(streams.iter_mut().find_map(|s| s.failure()).map_or(e, |f| {
+                stream::with_wrapper_hint(f, streamed.gzipped(), true)
+            }));
+        }
+    };
+    let emitted = finish_concurrently(streams, PairedAlignerStream::finish)
+        .map_err(|e| stream::with_wrapper_hint(e, streamed.gzipped(), true))?;
+    Ok((
+        value,
+        emitted
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, n)| [(2 * i, n), (2 * i + 1, n)])
+            .collect(),
+    ))
+}
+
+/// [`process_se_chunk_combined`], with the converted reads streamed through a FIFO.
+///
+/// Returns an empty vector: there is nothing on disk for the caller to delete.
+#[allow(clippy::too_many_arguments)]
+fn process_se_chunk_combined_streamed(
+    config: &RunConfig,
+    genome: &Genome,
+    refid: &HashMap<String, usize>,
+    input: &Path,
+    opts: &convert::ConvertOptions,
+    select_fn: SelectFn,
+    sinks: &mut Sinks,
+    counters: &mut Counters,
+) -> Result<Vec<convert::ConvertedReads>> {
+    let &[kind] = se_conv_kinds(config.library) else {
+        return Err(AlignerError::Validation(format!(
+            "internal: the single-pass combined-index path got a {:?} library",
+            config.library
+        )));
+    };
+    let sources = [stream::ConvSource {
+        input: input.to_path_buf(),
+        kind,
+        id_suffix: b"",
+    }];
+    let combined_opts = combined_aligner_options(config);
+    let specs = [InstanceSpec {
+        options: &combined_opts,
+        index: combined_basename(config)?,
+    }];
+    with_streamed_conversion(config, opts, &sources, &[0], false, |streamed| {
+        run_se_streamed_combined(config, &specs, streamed, |streams| {
+            drive_merge_combined(
+                input,
+                &mut streams[0],
+                config,
+                genome,
+                refid,
+                select_fn,
+                sinks,
+                counters,
+            )
+        })
+    })?;
+    Ok(Vec::new())
 }
 
 /// Re-read the original reads and, per read, gather the combined stream's `-k`
@@ -6968,6 +7164,11 @@ fn process_pe_chunk_combined(
     sinks: &mut PeSinks,
     counters: &mut Counters,
 ) -> Result<Vec<convert::ConvertedReads>> {
+    if config.stream_converted.enabled {
+        return process_pe_chunk_combined_streamed(
+            config, genome, refid, read_1, read_2, opts, k1, k2, select_fn, sinks, counters,
+        );
+    }
     let bt2 = &config.detected_aligner.path;
     let fasta = matches!(config.format, ReadFormat::FastA);
     let td = &config.output.temp_dir;
@@ -6991,16 +7192,7 @@ fn process_pe_chunk_combined(
         cr2.count
     );
 
-    let combined_basename = config
-        .genome
-        .combined_index_basename
-        .as_ref()
-        .ok_or_else(|| {
-            AlignerError::Validation(
-                "internal error: --combined_index reached alignment without a combined index"
-                    .into(),
-            )
-        })?;
+    let combined_basename = combined_basename(config)?;
     // Same option string the report header advertises (`combined_aligner_options`).
     let combined_opts = combined_aligner_options(config);
 
@@ -7038,6 +7230,59 @@ fn process_pe_chunk_combined(
     )?;
     stream.finish()?;
     Ok(vec![cr1, cr2])
+}
+
+/// [`process_pe_chunk_combined`], with the converted mates streamed through FIFOs.
+///
+/// Returns an empty vector: there is nothing on disk for the caller to delete.
+#[allow(clippy::too_many_arguments)]
+fn process_pe_chunk_combined_streamed(
+    config: &RunConfig,
+    genome: &Genome,
+    refid: &HashMap<String, usize>,
+    read_1: &Path,
+    read_2: &Path,
+    opts: &convert::ConvertOptions,
+    k1: convert::ConvKind,
+    k2: convert::ConvKind,
+    select_fn: SelectFnPe,
+    sinks: &mut PeSinks,
+    counters: &mut Counters,
+) -> Result<Vec<convert::ConvertedReads>> {
+    let sources = [
+        stream::ConvSource {
+            input: read_1.to_path_buf(),
+            kind: k1,
+            id_suffix: convert::pe_id_suffix(1)?,
+        },
+        stream::ConvSource {
+            input: read_2.to_path_buf(),
+            kind: k2,
+            id_suffix: convert::pe_id_suffix(2)?,
+        },
+    ];
+    let combined_opts = combined_aligner_options(config);
+    let specs = [InstanceSpec {
+        options: &combined_opts,
+        index: combined_basename(config)?,
+    }];
+    with_streamed_conversion(config, opts, &sources, &[0, 1], true, |streamed| {
+        run_pe_streamed_combined(config, &specs, streamed, |streams| {
+            drive_merge_combined_pe(
+                read_1,
+                read_2,
+                &mut streams[0],
+                config,
+                genome,
+                refid,
+                config.dovetail,
+                select_fn,
+                sinks,
+                counters,
+            )
+        })
+    })?;
+    Ok(Vec::new())
 }
 
 /// Re-read both original read files in lockstep and, per pair, gather the combined PE

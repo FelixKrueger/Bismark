@@ -1,6 +1,12 @@
 # Bismark Changelog
 
 
+## Bismark 3.6.0 (unreleased)
+
+### bismark (aligner)
+
+- **`--combined_index` now streams the converted reads to Bowtie 2 through named pipes for directional and PBAT libraries, so it no longer writes `_C_to_T`/`_G_to_A` temp files there ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN)).**
+
 ## Bismark 3.5.1 (released 2026-11-28)
 
 ### bismark (aligner)

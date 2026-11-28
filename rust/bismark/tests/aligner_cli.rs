@@ -8274,3 +8274,103 @@ fn combined_index_failed_input_leaves_only_the_finished_inputs_outputs() {
         ["good_bismark_bt2.bam", "good_bismark_bt2_SE_report.txt"]
     );
 }
+
+/// Run a combined-index fake streamed and with `--no_stream_converted`; the BAM records
+/// and the report (minus its timing line) must match, and each arm must say how it ran.
+#[cfg(unix)]
+fn assert_combined_fake_streams_identically(
+    make_fake: fn(&Path),
+    library: &[&str],
+    ids: &[&str],
+    paired: bool,
+) {
+    let genome = TempDir::new().unwrap();
+    make_genome_combined(genome.path());
+    let bins = TempDir::new().unwrap();
+    make_fake(bins.path());
+    let (r1, r2) = (
+        write_reads_ids(genome.path(), "r1.fq", ids),
+        write_reads_ids(genome.path(), "r2.fq", ids),
+    );
+    let mut arms = Vec::new();
+    for files in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let outdir = TempDir::new().unwrap();
+        let mut cmd = bin();
+        cmd.arg("--combined_index")
+            .args(library)
+            .arg("--genome")
+            .arg(genome.path())
+            .arg("--path_to_bowtie2")
+            .arg(bins.path())
+            .arg("--temp_dir")
+            .arg(temp.path())
+            .arg("--output_dir")
+            .arg(outdir.path());
+        if files {
+            cmd.arg("--no_stream_converted");
+        }
+        if paired {
+            cmd.arg("-1").arg(&r1).arg("-2").arg(&r2);
+        } else {
+            cmd.arg(&r1);
+        }
+        let out = cmd.assert().success().get_output().clone();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if files {
+            assert!(stderr.contains("Created"), "{stderr}");
+        } else {
+            assert!(stderr.contains("no temp file written"), "{stderr}");
+            let left: Vec<_> = fs::read_dir(temp.path()).unwrap().collect();
+            assert!(left.is_empty(), "streamed run left {left:?}");
+        }
+        let mut bam = None;
+        let mut report = None;
+        for e in fs::read_dir(outdir.path()).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name.ends_with(".bam") {
+                bam = Some(p);
+            } else if name.ends_with("_report.txt") {
+                report = Some(p);
+            }
+        }
+        let mut reader = bismark::io::BamReader::from_path(&bam.expect("a BAM")).unwrap();
+        let recs: Vec<String> = reader
+            .records()
+            .map(|r| format!("{:?}", r.unwrap()))
+            .collect();
+        let rep: Vec<String> = fs::read_to_string(report.expect("a report"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("Bismark completed in"))
+            .map(str::to_owned)
+            .collect();
+        arms.push((recs, rep));
+    }
+    assert!(!arms[0].0.is_empty(), "the fake must align something");
+    assert_eq!(arms[0], arms[1], "streamed and file arms differ");
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_index_streams_identically_for_every_single_pass_library() {
+    let se_dir = ["r_ot", "r_ob", "r_spur", "r_tie", "r_keep", "r_miss"];
+    let pbat = ["r_ctot", "r_ctob", "r_keep", "r_miss"];
+    let pe_dir = ["r_ot", "r_ob", "r_miss"];
+    let pe_pbat = ["r_ctot", "r_ctob", "r_miss"];
+    assert_combined_fake_streams_identically(make_fake_bowtie2_combined, &[], &se_dir, false);
+    assert_combined_fake_streams_identically(
+        make_fake_bowtie2_combined_pbat,
+        &["--pbat"],
+        &pbat,
+        false,
+    );
+    assert_combined_fake_streams_identically(make_fake_bowtie2_pe_combined, &[], &pe_dir, true);
+    assert_combined_fake_streams_identically(
+        make_fake_bowtie2_pe_combined_pbat,
+        &["--pbat"],
+        &pe_pbat,
+        true,
+    );
+}
