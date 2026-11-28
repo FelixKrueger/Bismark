@@ -12,11 +12,11 @@
 
 - **Breaking: `bismark prepare --minimap2 --combined_genome` now stops with an error before writing anything, since `bismark align --combined_index` does not support minimap2 ([#1301](https://github.com/FelixKrueger/Bismark/pull/1301)).**
 - **`bismark prepare --combined_genome` builds the combined index at the same time as the C→T and G→A indexes, which cut a GRCh38 run with Bowtie 2 at `--parallel 8` from 69 to 45 min but raises peak memory from 16 to 26 GiB; the index files are unchanged ([#1302](https://github.com/FelixKrueger/Bismark/pull/1302)).**
-- **`bismark prepare` exits 128 + N when an indexer (`bowtie2-build`, `hisat2-build`, `minimap2` or `bwa-mem3 index`) is killed by signal N (137 for an out-of-memory kill), including through the `bowtie2-build` wrapper, and names the killed indexer; other failures still exit 1 ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN)).**
+- **`bismark prepare` exits 128 + N when an indexer (`bowtie2-build`, `hisat2-build`, `minimap2` or `bwa-mem3 index`) is killed by signal N (137 for an out-of-memory kill), including through the `bowtie2-build` wrapper, and names the killed indexer; other failures still exit 1 ([#1306](https://github.com/FelixKrueger/Bismark/pull/1306)).**
 
 ### Rust library
 
-- **Breaking: `genome_prep::GenomePrepError` is now `#[non_exhaustive]` and gains an `IndexerKilled` variant and an `exit_code` method ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN)).**
+- **Breaking: `genome_prep::GenomePrepError` is now `#[non_exhaustive]` and gains an `IndexerKilled` variant and an `exit_code` method ([#1306](https://github.com/FelixKrueger/Bismark/pull/1306)).**
 
 ## Bismark 3.5.0 (released 2026-11-26)
 
