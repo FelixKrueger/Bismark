@@ -1,6 +1,6 @@
 # Wiki schema
 
-Template version: 0.11 (2026-11-05).
+Template version: 0.12 (2026-11-17).
 
 ## Local rules
 
