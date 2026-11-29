@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::aligner::child_signal::{self, Relay};
 
@@ -51,7 +52,8 @@ impl Orientation {
 pub struct Emitted {
     /// Primary records (pairs, for paired-end) in all.
     pub records: u64,
-    /// Of those, the ones the caller never advanced past.
+    /// Records the caller never advanced past; for paired-end this counts a leftover
+    /// secondary pair too.
     pub unconsumed: u64,
 }
 
@@ -63,6 +65,19 @@ fn is_primary(r: &SamRecord) -> bool {
 /// [`is_primary`] for a bare FLAG.
 fn is_primary_flag(flag: u16) -> bool {
     flag & 0x900 == 0
+}
+
+/// [`is_primary`] for a pair; both mates share the flag bit.
+fn is_primary_pair(p: &SamPair) -> bool {
+    is_primary(&p.read1)
+}
+
+/// Whether a raw SAM line is a primary record (a line with no parsable FLAG counts).
+fn is_primary_line(line: &[u8]) -> bool {
+    line.split(|&b| b == b'\t')
+        .nth(1)
+        .and_then(|f| std::str::from_utf8(f).ok()?.parse::<u16>().ok())
+        .is_none_or(is_primary_flag)
 }
 
 /// A parsed SAM alignment line (the fields Phase 4's scoring needs).
@@ -436,12 +451,7 @@ impl AlignerStream {
     /// the caller stopped early (Phase-4 early-stop). Non-zero exit → error
     /// (an intentional fail-closed deviation from Perl's fail-open pipe close).
     pub fn finish(mut self) -> Result<Emitted> {
-        let drained = drain_lines(&mut self.reader, |line| {
-            line.split(|&b| b == b'\t')
-                .nth(1)
-                .and_then(|f| std::str::from_utf8(f).ok()?.parse::<u16>().ok())
-                .is_none_or(is_primary_flag)
-        })?;
+        let drained = drain_lines(&mut self.reader, is_primary_line)?;
         let status = self.child.wait()?;
         self.finished = true;
         self.relay.finish();
@@ -479,6 +489,14 @@ impl AlignerStream {
     pub fn exit_failure(&mut self) -> Option<AlignerError> {
         if self.current.is_none() {
             let _ = self.child.wait();
+        }
+        self.failure()
+    }
+
+    /// [`exit_failure`](Self::exit_failure), waiting no later than `deadline`.
+    pub fn exit_failure_by(&mut self, deadline: Instant) -> Option<AlignerError> {
+        if self.current.is_none() {
+            wait_until(&mut self.child, deadline);
         }
         self.failure()
     }
@@ -532,6 +550,13 @@ fn kill_and_reap(child: &mut std::process::Child, relay: &Relay) -> bool {
     }
     let _ = child.wait();
     alive
+}
+
+/// Wait for `child` to exit, but no later than `deadline`.
+fn wait_until(child: &mut Child, deadline: Instant) {
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The error for a child that has already exited unsuccessfully, if it has.
@@ -728,7 +753,7 @@ pub struct PairedAlignerStream {
     reader: BufReader<ChildStdout>,
     current: Option<SamPair>,
     finished: bool,
-    /// Pairs read so far.
+    /// Primary pairs read so far.
     records: u64,
     /// The backend, for aligner-aware error messages (never-silent: a HISAT2 failure
     /// must not report "Bowtie 2").
@@ -762,7 +787,7 @@ impl UnprimedPairedAlignerStream {
         } else {
             Some(SamPair::from_lines(&line1, &line2)?)
         };
-        self.0.records = u64::from(self.0.current.is_some());
+        self.0.records = u64::from(self.0.current.as_ref().is_some_and(is_primary_pair));
         Ok(self.0)
     }
 }
@@ -853,13 +878,13 @@ impl PairedAlignerStream {
         } else {
             Some(SamPair::from_lines(&line1, &line2)?)
         };
-        self.records += u64::from(self.current.is_some());
+        self.records += u64::from(self.current.as_ref().is_some_and(is_primary_pair));
         Ok(())
     }
 
     /// Drain remaining stdout, reap the child, check exit status (as [`AlignerStream::finish`]).
     pub fn finish(mut self) -> Result<Emitted> {
-        let drained = drain_lines(&mut self.reader, |_| true)? / 2;
+        let drained = drain_lines(&mut self.reader, is_primary_line)? / 2;
         let status = self.child.wait()?;
         self.finished = true;
         self.relay.finish();
@@ -901,7 +926,15 @@ impl PairedAlignerStream {
         self.failure()
     }
 
-    /// The 1-based pair the merge stopped at, if it did not consume the stream.
+    /// [`exit_failure`](Self::exit_failure), waiting no later than `deadline`.
+    pub fn exit_failure_by(&mut self, deadline: Instant) -> Option<AlignerError> {
+        if self.current.is_none() {
+            wait_until(&mut self.child, deadline);
+        }
+        self.failure()
+    }
+
+    /// The primary-pair count where the merge stopped, if it did not consume the stream.
     pub fn stopped_at(&self) -> Option<u64> {
         self.current.is_some().then_some(self.records)
     }
@@ -928,7 +961,7 @@ impl Drop for PairedAlignerStream {
 pub struct PairedFileSamStream {
     reader: BufReader<noodles_bgzf::io::Reader<File>>,
     current: Option<SamPair>,
-    /// Pairs read so far (as [`PairedAlignerStream`]).
+    /// Primary pairs read so far (as [`PairedAlignerStream`]).
     records: u64,
 }
 
@@ -966,7 +999,7 @@ impl PairedFileSamStream {
             };
         };
         Ok(PairedFileSamStream {
-            records: u64::from(current.is_some()),
+            records: u64::from(current.as_ref().is_some_and(is_primary_pair)),
             reader,
             current,
         })
@@ -994,12 +1027,12 @@ impl PairedFileSamStream {
         } else {
             Some(SamPair::from_lines(&line1, &line2)?)
         };
-        self.records += u64::from(self.current.is_some());
+        self.records += u64::from(self.current.as_ref().is_some_and(is_primary_pair));
         Ok(())
     }
 
-    /// The 1-based pair the merge stopped at, if it did not consume the file (as
-    /// [`PairedAlignerStream::stopped_at`]).
+    /// The primary-pair count where the merge stopped, if it did not consume the file
+    /// (as [`PairedAlignerStream::stopped_at`]).
     pub fn stopped_at(&self) -> Option<u64> {
         self.current.is_some().then_some(self.records)
     }
@@ -1600,6 +1633,33 @@ mod tests {
         s.finish().unwrap();
     }
 
+    /// A child that closes its output and stays alive is waited for only until the
+    /// deadline; one that exits in time reports its failure.
+    #[cfg(unix)]
+    #[test]
+    fn exit_failure_by_stops_waiting_at_the_deadline() {
+        let (_d, mut lingers) = spawn_fake("exec >&-; sleep 30");
+        assert!(lingers.current().is_none());
+        let t = Instant::now();
+        assert!(
+            lingers
+                .exit_failure_by(Instant::now() + Duration::from_millis(300))
+                .is_none()
+        );
+        assert!(t.elapsed() < Duration::from_secs(5));
+
+        let (_d, mut fails) = spawn_fake("exec >&-; sleep 0.2; exit 3");
+        let t = Instant::now();
+        let err = fails
+            .exit_failure_by(Instant::now() + Duration::from_secs(10))
+            .expect("the child exits within the deadline");
+        assert!(err.to_string().contains("exited unsuccessfully"), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "returns once the child exits"
+        );
+    }
+
     /// Dropping an unfinished stream must also kill what the wrapper started:
     /// `bowtie2` runs `bowtie2-align-s` as its own child.
     #[cfg(unix)]
@@ -1844,6 +1904,49 @@ mod tests {
             a/2\\t147\\tchr1_CT_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\tAS:i:0\\tMD:Z:4\\n'";
         let (_d, mut s) = spawn_fake_pe(body);
         assert_eq!(s.stopped_at(), Some(1));
+        s.advance_pair().unwrap();
+        assert_eq!(s.stopped_at(), None);
+        s.finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pe_finish_counts_primary_pairs_only() {
+        let body = "printf 'a/1\\t99\\tchr1_CT_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t147\\tchr1_CT_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n\
+            a/1\\t355\\tchr1_GA_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t403\\tchr1_GA_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n\
+            b/1\\t77\\t*\\t0\\t0\\t*\\t*\\t0\\t0\\tACGT\\tIIII\\n\
+            b/2\\t141\\t*\\t0\\t0\\t*\\t*\\t0\\t0\\tACGT\\tIIII\\n\
+            b/1\\t355\\tchr1_GA_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            b/2\\t403\\tchr1_GA_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n'";
+        let (_d, mut s) = spawn_fake_pe(body);
+        s.advance_pair().unwrap(); // onto a's secondary pair
+        s.advance_pair().unwrap(); // onto b's primary pair, left unconsumed
+        assert_eq!(
+            s.finish().unwrap(),
+            Emitted {
+                records: 2,
+                unconsumed: 1
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pe_stopped_at_flags_a_secondary_pair_left_over() {
+        let body = "printf 'a/1\\t99\\tchr1_CT_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t147\\tchr1_CT_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n\
+            a/1\\t355\\tchr1_GA_converted\\t10\\t40\\t4M\\t=\\t20\\t14\\tACGT\\tIIII\\n\
+            a/2\\t403\\tchr1_GA_converted\\t20\\t40\\t4M\\t=\\t10\\t-14\\tACGT\\tIIII\\n'";
+        let (_d, mut s) = spawn_fake_pe(body);
+        assert_eq!(s.stopped_at(), Some(1));
+        s.advance_pair().unwrap();
+        assert_eq!(
+            s.stopped_at(),
+            Some(1),
+            "a leftover secondary pair is still unconsumed"
+        );
         s.advance_pair().unwrap();
         assert_eq!(s.stopped_at(), None);
         s.finish().unwrap();

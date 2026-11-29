@@ -44,7 +44,7 @@ A multi-arch image is published to the GitHub Container Registry:
 
 ```bash
 docker pull ghcr.io/felixkrueger/bismark:latest      # latest release
-docker pull ghcr.io/felixkrueger/bismark:3.5.1       # pinned
+docker pull ghcr.io/felixkrueger/bismark:3.6.0       # pinned
 ```
 
 The tools use their **canonical** names (`bismark`, `deduplicate_bismark`, …), so the image is a drop-in for pipelines such as nf-core/methylseq. (The `bismark` command in the container is a thin version-probe wrapper that reports the suite version in methylseq's expected format, then execs the real aligner; every other tool is the real binary.)
@@ -105,8 +105,9 @@ Or run it from source: download the [v0.25.1 release](https://github.com/FelixKr
 
 `bismark` can align against a **single combined CT+GA index** instead of the faithful 2 (directional) / 4
 (non-directional) separate per-strand aligner instances. It is **opt-in, never-silent, and concordance-gated —
-NOT byte-identical** to the faithful default (a small benign churn vs the per-strand oracle: directional ~0.013 %,
-non-directional ~0.022–0.044 %, pbat ~0.044 %, almost all unique↔ambiguous flips). The faithful default path is
+NOT byte-identical** to the faithful default (with Bowtie 2 on directional and PBAT data it raises mapping
+efficiency by about 0.9 percentage points; see the
+[benchmarks](https://felixkrueger.github.io/Bismark/rust/benchmarks/#combined-index-modes)). The faithful default path is
 unchanged; use combined mode only when you opt in.
 
 **Prerequisite — build the combined index once** (genome-prep adds `Bisulfite_Genome/Combined/`):
@@ -177,6 +178,10 @@ The per-tool crate/version columns are the historical/frozen record: since the P
 
 Reverse-chronological log of the main Rust-rewrite shipping events. One headline per event; per-crate detail is in the crate READMEs/CHANGELOGs.
 
+- **2026-11-29** — docs **combined-index concordance and benchmarks from complete methylseq runs** ([#1315](https://github.com/FelixKrueger/Bismark/pull/1315); `plans/11282026_bismark-3.6.0-release/`) — the concordance figures come from nf-core/methylseq `test_full` (mapping efficiency +0.7–1.0 pp; 0.16 % of pairs in one sample move, mostly in repeats), replacing the earlier 0.01–0.1 % estimates; directional align table per-strand vs files vs streamed; older benchmark sections dated.
+- **2026-11-29** — `bismark` aligner tests **shared genome fixtures built once per process** ([#1316](https://github.com/FelixKrueger/Bismark/pull/1316); `plans/11292026_stream-test-fixture-race/`) — the two combined-index streaming tests in `aligner_stream_converted.rs` no longer race on one cached index; test-only.
+- **2026-11-29** — `bismark` aligner **combined-index FIFO streaming, non-directional models** ([#1312](https://github.com/FelixKrueger/Bismark/pull/1312); `plans/11282026_combined-index-fifo-streaming/phase2-nondirectional/`) — sequential, `--combined_index_parallel` and `--combined_index_single_pass` stream their converted reads; GRCh38 10M PE sequential peak `--temp_dir` 8.90 → 0.93 GB (spill only), output identical to `--no_stream_converted`.
+- **2026-11-29** — `bismark` aligner **combined-index FIFO streaming, directional + PBAT** ([#1311](https://github.com/FelixKrueger/Bismark/pull/1311); `plans/11282026_combined-index-fifo-streaming/`) — `--combined_index` streams the converted reads for directional and PBAT libraries; GRCh38 10M PE peak `--temp_dir` 3.99 GB → 0, output identical to `--no_stream_converted` and to 3.5.1.
 - **2026-11-28** — `bismark_genome_preparation` **signal-aware exit codes** ([#1306](https://github.com/FelixKrueger/Bismark/pull/1306); `plans/11282026_prepare-indexer-signal-exit/`) — `bismark prepare` exits 128 + N when `bowtie2-build` (its wrapper reports a kill as exit 256 − N), `hisat2-build`, `minimap2` or `bwa-mem3 index` is killed by signal N, so Nextflow retries an out-of-memory genome build; `GenomePrepError` is `#[non_exhaustive]` with a new `IndexerKilled` variant.
 - **2026-11-28** — `bismark_genome_preparation` **combined index built alongside the per-strand ones** ([#1302](https://github.com/FelixKrueger/Bismark/pull/1302); `plans/11272026_genome-prep-combined-threads/`) — with `--combined_genome` the three indexers run at once (combined N threads, C→T/G→A N/2 each); GRCh38 Bowtie 2 at `--parallel 8`: whole run 69 → 45 min, peak RSS 16 → 26 GiB, index bytes unchanged.
 - **2026-11-28** — `bismark_genome_preparation` **rejects `--minimap2 --combined_genome`** ([#1301](https://github.com/FelixKrueger/Bismark/pull/1301); `plans/11282026_prepare-reject-minimap2-combined/`) — `Cli::validate` stops before anything is written, since `bismark align --combined_index` does not support minimap2; GRCh38 no longer spends ~21 GiB of peak memory on an unusable `BS_combined.mmi`.

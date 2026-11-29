@@ -468,7 +468,6 @@ pub struct StreamConverted {
 pub fn resolve_stream_converted(
     no_stream_converted: bool,
     aligner: Aligner,
-    combined_index: bool,
     five_base: bool,
     rammap_in_memory: bool,
 ) -> StreamConverted {
@@ -508,9 +507,6 @@ pub fn resolve_stream_converted(
             );
         }
         Aligner::BwaMem3 => return no("bwa-mem3 is a 5-Base engine; there are no converted reads"),
-    }
-    if combined_index {
-        return no("the combined-index alignment models still read the converted reads as files");
     }
     StreamConverted {
         enabled: true,
@@ -1318,10 +1314,6 @@ pub fn resolve(cli: &Cli, command_line: String) -> Result<RunConfig> {
         stream_converted: resolve_stream_converted(
             cli.no_stream_converted,
             aligner,
-            cli.combined_index
-                || cli.combined_index_sequential
-                || cli.combined_index_single_pass
-                || cli.combined_index_parallel,
             cli.illumina_5base,
             // Same predicate as the routing in `process_se_chunk`, so the two
             // cannot disagree.

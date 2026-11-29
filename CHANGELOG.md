@@ -1,6 +1,18 @@
 # Bismark Changelog
 
 
+## Bismark 3.6.0 (released 2026-11-29)
+
+### bismark (aligner)
+
+- **With Bowtie 2, `--combined_index` streams the converted reads through named pipes in every alignment model, so it writes no converted-read temp files ([#1311](https://github.com/FelixKrueger/Bismark/pull/1311), [#1312](https://github.com/FelixKrueger/Bismark/pull/1312)).**
+- **`--combined_index_single_pass` with paired-end mates of unequal length now stops with an error instead of aligning only as many pairs as the shorter file holds ([#1312](https://github.com/FelixKrueger/Bismark/pull/1312)).**
+- **`bismark align --combined_index_single_pass` now exits 128 + N when Bowtie 2 is killed by signal N, as in every other mode ([#1312](https://github.com/FelixKrueger/Bismark/pull/1312)).**
+
+### Rust library
+
+- **Breaking: `aligner::config::resolve_stream_converted` no longer takes a combined-index argument ([#1312](https://github.com/FelixKrueger/Bismark/pull/1312)).**
+
 ## Bismark 3.5.1 (released 2026-11-28)
 
 ### bismark (aligner)

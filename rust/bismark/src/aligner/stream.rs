@@ -128,14 +128,28 @@ pub fn fifo_name(converted_name: &str, slot: usize, set: u64) -> String {
         Some((stem, ext)) => (stem, Some(ext)),
         None => (converted_name, None),
     };
-    // Truncate on a char boundary, so a non-ASCII sample name cannot panic here.
-    let capped = match stem.char_indices().nth(NAME_STEM_CAP) {
-        Some((byte_idx, _)) => &stem[..byte_idx],
-        None => stem,
-    };
+    let capped = cap_stem(stem);
     match ext {
         Some(ext) => format!("{capped}.s{slot}.{pid}.{set}.fifo.{ext}"),
         None => format!("{capped}.s{slot}.{pid}.{set}.fifo"),
+    }
+}
+
+/// The file name of a streamed sequential run's pass-1 spill, capped as [`fifo_name`].
+pub(crate) fn spill_name(converted_name: &str) -> String {
+    let set = next_fifo_set();
+    format!(
+        "{}.{}.{set}.ct_pass.sam.gz",
+        cap_stem(converted_name),
+        std::process::id()
+    )
+}
+
+/// The first [`NAME_STEM_CAP`] characters of `stem`, cut on a char boundary.
+fn cap_stem(stem: &str) -> &str {
+    match stem.char_indices().nth(NAME_STEM_CAP) {
+        Some((byte_idx, _)) => &stem[..byte_idx],
+        None => stem,
     }
 }
 
@@ -229,8 +243,28 @@ mod writer_state {
 /// How long teardown waits for the writers once every aligner is reaped.
 const TEARDOWN_LIMIT: Duration = Duration::from_secs(10);
 
-/// One converted read stream to produce: an input file, a substitution, and the
-/// paired-end read-number tag (`b""` for single-end).
+/// What a conversion pass writes per input record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConvShape {
+    /// One record, converted C→T or G→A.
+    Plain(ConvKind),
+    /// The `__CT`-tagged record converted with `ct_half`, then the `__GA`-tagged
+    /// record with the other conversion (the single-pass combined-index model).
+    Tagged { ct_half: ConvKind },
+}
+
+impl ConvShape {
+    /// The temp-file stem this pass stands in for.
+    fn file_base(self) -> &'static str {
+        match self {
+            ConvShape::Plain(kind) => convert::file_base_for(kind),
+            ConvShape::Tagged { .. } => convert::TAGGED_FILE_BASE,
+        }
+    }
+}
+
+/// One converted read stream to produce: an input file, what to write per record,
+/// and the paired-end read-number tag (`b""` for single-end).
 ///
 /// The unit of conversion work, as distinct from a consumer (one aligner
 /// instance's view of a source). Several consumers can share a source.
@@ -238,10 +272,30 @@ const TEARDOWN_LIMIT: Duration = Duration::from_secs(10);
 pub(crate) struct ConvSource {
     /// The original read file to convert.
     pub input: PathBuf,
-    /// C→T or G→A.
-    pub kind: ConvKind,
+    /// The conversion pass.
+    pub shape: ConvShape,
     /// `/1/1`, `/2/2`, or empty for single-end (`convert::pe_id_suffix`).
     pub id_suffix: &'static [u8],
+}
+
+impl ConvSource {
+    /// A plain C→T or G→A source.
+    pub(crate) fn plain(input: &Path, kind: ConvKind, id_suffix: &'static [u8]) -> Self {
+        ConvSource {
+            input: input.to_path_buf(),
+            shape: ConvShape::Plain(kind),
+            id_suffix,
+        }
+    }
+
+    /// A single-pass tagged source whose `__CT` half is converted with `ct_half`.
+    pub(crate) fn tagged(input: &Path, ct_half: ConvKind, id_suffix: &'static [u8]) -> Self {
+        ConvSource {
+            input: input.to_path_buf(),
+            shape: ConvShape::Tagged { ct_half },
+            id_suffix,
+        }
+    }
 }
 
 /// A [`Write`] that buffers into blocks and hands each block to every consumer
@@ -377,6 +431,8 @@ pub(crate) struct StreamedConversion {
     demands: Vec<usize>,
     /// Per source: the input file it converts.
     inputs: Vec<PathBuf>,
+    /// Per source: whether it writes tagged records (two per input record).
+    tagged: Vec<bool>,
     /// How long [`finish_checked`](Self::finish_checked) waits for the writers.
     teardown_limit: Duration,
     /// Declared last so the pipes are unlinked *after* the thread handles are
@@ -416,7 +472,7 @@ impl StreamedConversion {
                     sources.len()
                 ))
             })?;
-            let file_base = convert::file_base_for(s.kind);
+            let file_base = s.shape.file_base();
             names.push(fifo_name(
                 &convert::converted_name(&s.input, &plain, file_base, fasta)?,
                 consumer,
@@ -464,6 +520,10 @@ impl StreamedConversion {
             released: demands.iter().map(|_| AtomicBool::new(false)).collect(),
             demands: demands.to_vec(),
             inputs: sources.iter().map(|s| s.input.clone()).collect(),
+            tagged: sources
+                .iter()
+                .map(|s| matches!(s.shape, ConvShape::Tagged { .. }))
+                .collect(),
             teardown_limit: TEARDOWN_LIMIT,
             _fifos: fifos,
         })
@@ -590,9 +650,14 @@ impl StreamedConversion {
         }
         let per_source = fold_by_source(&self.demands, &self.inputs, &self.paths, &counts)?;
         let input = |c: usize| self.inputs[self.demands[c]].display();
-        let unit = if paired { "pair" } else { "read" };
         for &(consumer, e) in returned {
             let sent = counts[consumer].sent;
+            let unit = match (self.tagged[self.demands[consumer]], paired) {
+                (false, false) => "read",
+                (false, true) => "pair",
+                (true, false) => "tagged read",
+                (true, true) => "tagged pair",
+            };
             // A paired-end instance reads consumers 2i (`-1`) and 2i+1 (`-2`).
             let path = if paired {
                 format!("{} and {}", input(consumer & !1), input(consumer | 1))
@@ -604,7 +669,7 @@ impl StreamedConversion {
                     "the aligner reading {path} returned read names that stop matching the \
                      input at {unit} {} of {sent}; if the input has Windows (CRLF) line \
                      endings, convert it (e.g. with dos2unix); {WRAPPER_HINT}",
-                    e.records - e.unconsumed + 1
+                    e.records.saturating_sub(e.unconsumed) + 1
                 )));
             }
             if e.records < sent {
@@ -817,13 +882,13 @@ fn spawn_converters(
                 s.input.display()
             )));
         }
-        let (input, kind, id_suffix) = (s.input.clone(), s.kind, s.id_suffix);
+        let (input, conv, id_suffix) = (s.input.clone(), s.shape, s.id_suffix);
         let opts = opts.clone();
         let failed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&failed);
         converters.push(Converter {
             handle: std::thread::spawn(move || {
-                converter_thread(input, fasta, opts, kind, id_suffix, senders, shape, &flag)
+                converter_thread(input, fasta, opts, conv, id_suffix, senders, shape, &flag)
             }),
             failed,
         });
@@ -1016,14 +1081,14 @@ fn serve_late_readers(path: &Path, closing: &AtomicBool) {
 
 /// Run one conversion pass, fanning it out to every consumer of that source.
 ///
-/// Uses [`convert::convert_fastq_into`] / [`convert::convert_fasta_into`], the
-/// same loops the file path runs.
+/// Uses [`convert::convert_fastq_into`], [`convert::convert_fasta_into`] or
+/// [`convert::convert_tagged_into`], the same loops the file path runs.
 #[allow(clippy::too_many_arguments)]
 fn converter_thread(
     input: PathBuf,
     fasta: bool,
     opts: ConvertOptions,
-    kind: ConvKind,
+    conv: ConvShape,
     id_suffix: &'static [u8],
     senders: Vec<SyncSender<Arc<[u8]>>>,
     shape: Shape,
@@ -1032,10 +1097,21 @@ fn converter_thread(
     let lines_per_record = if fasta { 2 } else { 4 };
     let mut out = FanOut::new(senders, shape.lines_per_block, lines_per_record);
     let converted = convert::open_reader(&input).and_then(|mut reader| {
-        let (count, _seqid_tabs) = if fasta {
-            convert::convert_fasta_into(&mut *reader, &opts, kind, id_suffix, &mut out)?
-        } else {
-            convert::convert_fastq_into(&mut *reader, &opts, kind, id_suffix, &mut out)?
+        let (count, _seqid_tabs) = match conv {
+            ConvShape::Plain(kind) if fasta => {
+                convert::convert_fasta_into(&mut *reader, &opts, kind, id_suffix, &mut out)?
+            }
+            ConvShape::Plain(kind) => {
+                convert::convert_fastq_into(&mut *reader, &opts, kind, id_suffix, &mut out)?
+            }
+            ConvShape::Tagged { ct_half } => convert::convert_tagged_into(
+                &mut *reader,
+                &opts,
+                fasta,
+                ct_half,
+                id_suffix,
+                &mut out,
+            )?,
         };
         out.flush()?;
         Ok(count)
@@ -1172,7 +1248,7 @@ mod tests {
 
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let demands = [0usize, 0]; // two aligner instances read the same source
@@ -1207,7 +1283,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         // Two consumers, neither ever opened, called after every "aligner" has
@@ -1226,7 +1302,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0, 0]).unwrap();
@@ -1259,7 +1335,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0, 0]).unwrap();
@@ -1279,7 +1355,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0, 0]).unwrap();
@@ -1307,7 +1383,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0, 0]).unwrap();
@@ -1335,7 +1411,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0, 0]).unwrap();
@@ -1359,7 +1435,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0]).unwrap();
@@ -1383,7 +1459,7 @@ mod tests {
         gz.gzip = true;
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &gz, &sources, &[0]).unwrap();
@@ -1422,7 +1498,7 @@ mod tests {
 
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         // Two consumers off one source, as directional single-end does.
@@ -1460,7 +1536,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let (readers, conversion) = InMemoryConversion::start(false, &o, &sources, &[0]).unwrap();
@@ -1510,7 +1586,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let (readers, conversion) =
@@ -1557,7 +1633,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0, 0]).unwrap();
@@ -1592,7 +1668,7 @@ mod tests {
         .unwrap();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0, 0]).unwrap();
@@ -1620,7 +1696,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0]).unwrap();
@@ -1652,7 +1728,7 @@ mod tests {
         let o = opts();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed = StreamedConversion::start(tmp.path(), false, &o, &sources, &[0]).unwrap();
@@ -1696,7 +1772,7 @@ mod tests {
             std::fs::write(&input, b"@r1\nACGT\n+\nIIII\n@r2\nACGT\n+\nIIII\n").unwrap();
             sources.push(ConvSource {
                 input,
-                kind,
+                shape: ConvShape::Plain(kind),
                 id_suffix: b"",
             });
         }
@@ -1733,7 +1809,7 @@ mod tests {
         std::fs::write(&input, b"@r1\nACGT\n+\nIIII\n\n\n\n\n@r2\nACGT\n+\nIIII\n").unwrap();
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let run = |records: u64, unconsumed: u64| {
@@ -1761,6 +1837,29 @@ mod tests {
         assert_eq!(run(2, 0).unwrap(), vec![3]);
     }
 
+    /// A tagged source counts tagged records and says so.
+    #[test]
+    fn finish_checked_names_tagged_records() {
+        let tmp = TempDir::new().unwrap();
+        let input = tmp.path().join("two.fastq");
+        std::fs::write(&input, b"@r1\nACGT\n+\nIIII\n@r2\nACGT\n+\nIIII\n").unwrap();
+        let sources = vec![ConvSource::tagged(&input, ConvKind::Ct, b"")];
+        let streamed =
+            StreamedConversion::start(tmp.path(), false, &opts(), &sources, &[0]).unwrap();
+        let p = streamed.path(0).to_path_buf();
+        let emitted = Emitted {
+            records: 3,
+            unconsumed: 0,
+        };
+        let err = within(60, move || {
+            std::fs::read(p).unwrap();
+            streamed.finish_checked(&[(0, emitted)], false)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("returned 3 of 4 tagged reads"), "{err}");
+    }
+
     /// A pipe held open by something that never reads it fails the teardown once
     /// the limit passes, naming the pipe and the fix.
     #[test]
@@ -1769,7 +1868,7 @@ mod tests {
         let input = write_fixture(tmp.path());
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let mut streamed =
@@ -1844,7 +1943,7 @@ mod tests {
         let input = write_truncated_gz(tmp.path());
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed =
@@ -1874,7 +1973,7 @@ mod tests {
         let input = write_truncated_gz(tmp.path());
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed =
@@ -1899,7 +1998,7 @@ mod tests {
         let input = write_truncated_gz(tmp.path());
         let sources = vec![ConvSource {
             input,
-            kind: ConvKind::Ct,
+            shape: ConvShape::Plain(ConvKind::Ct),
             id_suffix: b"",
         }];
         let streamed =
@@ -1968,12 +2067,12 @@ mod tests {
         let sources = vec![
             ConvSource {
                 input: r1.clone(),
-                kind: ConvKind::Ct,
+                shape: ConvShape::Plain(ConvKind::Ct),
                 id_suffix: b"/1/1",
             },
             ConvSource {
                 input: r2.clone(),
-                kind: ConvKind::Ga,
+                shape: ConvShape::Plain(ConvKind::Ga),
                 id_suffix: b"/2/2",
             },
         ];
@@ -2008,6 +2107,55 @@ mod tests {
         assert_eq!(got[1], m2);
         assert_eq!(got[2], m1);
         assert_eq!(got[3], m2);
+    }
+
+    /// A tagged source carries the bytes of the single-pass tagged files: SE, and
+    /// both PE mates (mate 1's `__CT` half C→T, mate 2's G→A).
+    #[test]
+    fn tagged_streams_match_the_tagged_files() {
+        use crate::aligner::convert::{
+            convert_pe_tagged_interleaved, convert_se_tagged_interleaved,
+        };
+        let tmp = TempDir::new().unwrap();
+        let files = tmp.path().join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let r1 = write_fixture(tmp.path());
+        let r2 = tmp.path().join("reads_2.fastq");
+        std::fs::copy(&r1, &r2).unwrap();
+        let o = opts();
+        let read_all = |sources: &[ConvSource]| {
+            let demands: Vec<usize> = (0..sources.len()).collect();
+            let streamed =
+                StreamedConversion::start(tmp.path(), false, &o, sources, &demands).unwrap();
+            let readers: Vec<_> = demands
+                .iter()
+                .map(|&c| {
+                    let p = streamed.path(c).to_path_buf();
+                    std::thread::spawn(move || std::fs::read(p).unwrap())
+                })
+                .collect();
+            let got: Vec<Vec<u8>> = readers.into_iter().map(|h| h.join().unwrap()).collect();
+            (got, streamed.finish().unwrap())
+        };
+        let tagged = |input: &Path, ct_half, id_suffix| ConvSource {
+            input: input.to_path_buf(),
+            shape: ConvShape::Tagged { ct_half },
+            id_suffix,
+        };
+
+        let se = convert_se_tagged_interleaved(&r1, &files, &o, false).unwrap();
+        let (got, counts) = read_all(&[tagged(&r1, ConvKind::Ct, b"")]);
+        assert_eq!(counts, vec![20_000], "base reads, not tagged records");
+        assert_eq!(got[0], std::fs::read(&se.path).unwrap());
+
+        let (pe1, pe2) = convert_pe_tagged_interleaved(&r1, &r2, &files, &o, false).unwrap();
+        let (got, counts) = read_all(&[
+            tagged(&r1, ConvKind::Ct, b"/1/1"),
+            tagged(&r2, ConvKind::Ga, b"/2/2"),
+        ]);
+        assert_eq!(counts, vec![20_000, 20_000]);
+        assert_eq!(got[0], std::fs::read(&pe1.path).unwrap());
+        assert_eq!(got[1], std::fs::read(&pe2.path).unwrap());
     }
 
     #[test]
@@ -2083,9 +2231,67 @@ mod tests {
     /// The cap falls on a character boundary, so a non-ASCII name cannot panic.
     #[test]
     fn fifo_names_cap_on_a_char_boundary() {
-        let long = format!("{}.fastq", "é".repeat(200));
+        // The leading "a" puts byte 64 inside a two-byte "é".
+        let long = format!("a{}.fastq", "é".repeat(200));
         let name = fifo_name(&long, 0, 0);
         assert!(name.ends_with(".fastq"), "{name}");
         assert!(name.len() < 200, "got {} bytes", name.len());
+    }
+
+    #[test]
+    fn spill_names_are_capped_distinct_and_keep_short_names() {
+        let pid = std::process::id();
+        let short = spill_name("r_1.fq_C_to_T.fastq");
+        assert!(
+            short.starts_with(&format!("r_1.fq_C_to_T.fastq.{pid}."))
+                && short.ends_with(".ct_pass.sam.gz"),
+            "{short}"
+        );
+        assert_ne!(
+            short,
+            spill_name("r_1.fq_C_to_T.fastq"),
+            "one name per call"
+        );
+        let long = spill_name(&format!("a{}", "é".repeat(200)));
+        assert!(long.ends_with(".ct_pass.sam.gz"), "{long}");
+        assert_eq!(
+            long.split('.').next().unwrap().chars().count(),
+            NAME_STEM_CAP
+        );
+    }
+
+    /// A paired tagged source names tagged pairs.
+    #[test]
+    fn finish_checked_names_tagged_pairs() {
+        let tmp = TempDir::new().unwrap();
+        let mut sources = Vec::new();
+        for (name, kind, suffix) in [
+            ("r_1.fastq", ConvKind::Ct, &b"/1/1"[..]),
+            ("r_2.fastq", ConvKind::Ga, &b"/2/2"[..]),
+        ] {
+            let input = tmp.path().join(name);
+            std::fs::write(&input, b"@r1\nACGT\n+\nIIII\n@r2\nACGT\n+\nIIII\n").unwrap();
+            sources.push(ConvSource::tagged(&input, kind, suffix));
+        }
+        let streamed =
+            StreamedConversion::start(tmp.path(), false, &opts(), &sources, &[0, 1]).unwrap();
+        let paths: Vec<PathBuf> = (0..2).map(|c| streamed.path(c).to_path_buf()).collect();
+        let e = Emitted {
+            records: 3,
+            unconsumed: 0,
+        };
+        let err = within(60, move || {
+            let readers: Vec<_> = paths
+                .into_iter()
+                .map(|p| std::thread::spawn(move || std::fs::read(p).unwrap()))
+                .collect();
+            for r in readers {
+                r.join().unwrap();
+            }
+            streamed.finish_checked(&[(0, e), (1, e)], true)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("returned 3 of 4 tagged pairs"), "{err}");
     }
 }
