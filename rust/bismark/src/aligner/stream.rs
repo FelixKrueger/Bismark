@@ -604,7 +604,7 @@ impl StreamedConversion {
                     "the aligner reading {path} returned read names that stop matching the \
                      input at {unit} {} of {sent}; if the input has Windows (CRLF) line \
                      endings, convert it (e.g. with dos2unix); {WRAPPER_HINT}",
-                    e.records - e.unconsumed + 1
+                    e.records.saturating_sub(e.unconsumed) + 1
                 )));
             }
             if e.records < sent {

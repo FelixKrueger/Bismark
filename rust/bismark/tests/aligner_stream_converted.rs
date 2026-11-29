@@ -56,7 +56,7 @@ fn hisat2_falls_back_to_files_and_says_why() {
 fn every_unsupported_mode_explains_itself() {
     for (label, s) in [
         (
-            "combined index",
+            "a non-directional combined index",
             resolve_stream_converted(false, Aligner::Bowtie2, true, false, false),
         ),
         (
@@ -108,6 +108,25 @@ fn no_stream_converted_also_turns_off_the_in_memory_path() {
     let s = resolve_stream_converted(true, Aligner::Rammap, false, false, true);
     assert!(!s.enabled);
     assert!(s.reason.is_none());
+}
+
+/// The non-directional combined-index models name themselves in the fallback.
+#[test]
+fn non_directional_combined_index_names_itself() {
+    let s = resolve_stream_converted(false, Aligner::Bowtie2, true, false, false);
+    assert!(
+        s.reason
+            .is_some_and(|r| r.contains("non-directional combined-index")),
+        "the fallback must say which combined models read files"
+    );
+}
+
+/// HISAT2 keeps its own reason in a combined-index run.
+#[test]
+fn hisat2_combined_index_keeps_the_hisat2_reason() {
+    let s = resolve_stream_converted(false, Aligner::Hisat2, true, false, false);
+    assert!(!s.enabled);
+    assert!(s.reason.is_some_and(|r| r.contains("HISAT2")));
 }
 
 #[test]
@@ -274,4 +293,191 @@ fn streamed_and_file_paths_produce_identical_bams() {
         "pe_nondir",
         &["-1", r1, "-2", r2, "--non_directional"],
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 — combined index (directional and PBAT)
+// ---------------------------------------------------------------------------
+
+/// [`prepared_genome`] with a combined Bowtie 2 index as well, in its own cache.
+fn prepared_combined_genome() -> Option<PathBuf> {
+    let dir = repo_root().join("rust/target/tests/stream_converted_genome_combined");
+    let marker = dir.join(".prepared");
+    if marker.exists() {
+        return Some(dir);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let fa = dir.join("ecoli.fa.gz");
+    if !fa.exists() {
+        std::fs::copy(repo_root().join("test_files/NC_010473.fa.gz"), &fa).ok()?;
+    }
+    let ok = Command::cargo_bin("bismark_genome_preparation")
+        .ok()?
+        .args(["--bowtie2", "--combined_genome", dir.to_str()?])
+        .timeout(std::time::Duration::from_secs(1800))
+        .output()
+        .ok()?
+        .status
+        .success();
+    if !ok {
+        return None;
+    }
+    std::fs::write(&marker, b"").ok()?;
+    Some(dir)
+}
+
+/// A report's lines, minus the wall-clock line.
+fn report_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .expect("report")
+        .lines()
+        .filter(|l| !l.starts_with("Bismark completed in"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Align `args` streamed and with `--no_stream_converted` and require every output
+/// to agree: BAM records, reports minus their timing line, and all other files byte
+/// for byte. The streamed arm must leave its temp dir empty.
+fn assert_combined_ab_identical(genome: &Path, label: &str, args: &[&str]) {
+    let tmp = TempDir::new().unwrap();
+    let mut arms = Vec::new();
+    for arm in ["stream", "files"] {
+        let out = tmp.path().join(format!("{label}_{arm}_out"));
+        let temp = tmp.path().join(format!("{label}_{arm}_tmp"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut cmd = Command::cargo_bin("bismark").unwrap();
+        cmd.args(["--genome", genome.to_str().unwrap(), "--combined_index"])
+            .args(args)
+            .args(["-o", out.to_str().unwrap()])
+            .args(["--temp_dir", temp.to_str().unwrap()])
+            .timeout(std::time::Duration::from_secs(900));
+        if arm == "files" {
+            cmd.arg("--no_stream_converted");
+        }
+        let assert = cmd.assert().success();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+        arms.push((out, temp, stderr));
+    }
+    let (stream_out, stream_temp, stream_err) = &arms[0];
+    let (files_out, _, files_err) = &arms[1];
+
+    let names = |dir: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let outputs = names(stream_out);
+    assert_eq!(
+        outputs,
+        names(files_out),
+        "[{label}] output file sets differ"
+    );
+    let mut aligned = false;
+    for name in &outputs {
+        let (a, b) = (stream_out.join(name), files_out.join(name));
+        if name.ends_with(".bam") {
+            let (x, y) = (records(&a), records(&b));
+            aligned |= !x.is_empty();
+            assert_eq!(x, y, "[{label}] {name} records differ");
+        } else if name.ends_with("_report.txt") {
+            assert_eq!(
+                report_lines(&a),
+                report_lines(&b),
+                "[{label}] {name} differs"
+            );
+        } else {
+            let (x, y) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+            assert!(x == y, "[{label}] {name} differs");
+        }
+    }
+    assert!(aligned, "[{label}] the fixture must actually align");
+
+    let leftovers = names(stream_temp);
+    assert!(
+        leftovers.is_empty(),
+        "[{label}] streaming arm left {leftovers:?} in the temp dir"
+    );
+    assert!(
+        stream_err.contains("no temp file written")
+            && stream_err.contains("converted reads: streamed to the aligner through FIFOs"),
+        "[{label}] the streaming arm must say it streamed"
+    );
+    assert!(
+        files_err.contains("Created") && files_err.contains("converted version"),
+        "[{label}] the file arm must keep its original banner"
+    );
+}
+
+/// `test_R1` as FastA, for the FastA cell.
+fn fasta_copy(fastq_gz: &Path, dir: &Path) -> PathBuf {
+    use std::io::{BufRead, BufReader, Write};
+    let reader = BufReader::new(flate2::read::MultiGzDecoder::new(
+        std::fs::File::open(fastq_gz).unwrap(),
+    ));
+    let out_path = dir.join("test_R1.fa");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&out_path).unwrap());
+    let lines: Vec<String> = reader.lines().map(|l| l.unwrap()).collect();
+    for rec in lines.chunks(4) {
+        writeln!(out, ">{}\n{}", &rec[0][1..], rec[1]).unwrap();
+    }
+    out_path
+}
+
+/// A plain (un-gzipped) copy of `fastq_gz`.
+fn plain_copy(fastq_gz: &Path, dir: &Path) -> PathBuf {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(fastq_gz).unwrap()),
+        &mut bytes,
+    )
+    .unwrap();
+    let p = dir.join("test_R1_plain.fastq");
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+#[test]
+fn combined_index_streamed_and_file_paths_produce_identical_outputs() {
+    if !on_path("bowtie2") || !on_path("bowtie2-build") {
+        eprintln!("SKIP combined_index_streamed_and_file_paths: bowtie2 not on PATH");
+        return;
+    }
+    let Some(genome) = prepared_combined_genome() else {
+        eprintln!("SKIP combined_index_streamed_and_file_paths: genome prep failed");
+        return;
+    };
+    let root = repo_root();
+    let r1p = root.join("test_files/test_R1.fastq.gz");
+    let r2p = root.join("test_files/test_R2.fastq.gz");
+    let (r1, r2) = (r1p.to_str().unwrap(), r2p.to_str().unwrap());
+    let scratch = TempDir::new().unwrap();
+    let fa = fasta_copy(&r1p, scratch.path());
+    let plain = plain_copy(&r1p, scratch.path());
+
+    assert_combined_ab_identical(&genome, "se_dir", &["--single_end", r1]);
+    // R2 of a directional library comes from the complementary strands, so it maps
+    // as PBAT; swapping the mates does the same for paired-end.
+    assert_combined_ab_identical(&genome, "se_pbat", &["--pbat", r2]);
+    assert_combined_ab_identical(&genome, "pe_dir", &["-1", r1, "-2", r2]);
+    assert_combined_ab_identical(&genome, "pe_pbat", &["--pbat", "-1", r2, "-2", r1]);
+    assert_combined_ab_identical(&genome, "se_upto", &["--upto", "2000", r1]);
+    assert_combined_ab_identical(
+        &genome,
+        "pe_skip_upto",
+        &["--skip", "500", "--upto", "2000", "-1", r1, "-2", r2],
+    );
+    assert_combined_ab_identical(&genome, "se_aux", &["--unmapped", "--ambiguous", r1]);
+    assert_combined_ab_identical(
+        &genome,
+        "pe_aux",
+        &["--unmapped", "--ambiguous", "-1", r1, "-2", r2],
+    );
+    assert_combined_ab_identical(&genome, "se_fasta", &["--fasta", fa.to_str().unwrap()]);
+    assert_combined_ab_identical(&genome, "se_plain", &[plain.to_str().unwrap()]);
 }
