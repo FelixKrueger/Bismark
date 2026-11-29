@@ -4743,7 +4743,7 @@ struct InstanceSpec<'a> {
     index: &'a Path,
 }
 
-/// How long a merge error waits for an aligner whose output has ended to exit.
+/// How long, in all, a merge error waits for aligners whose output has ended to exit.
 const MERGE_ERROR_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Stream `sources` to the instances `run` drives: start the conversion, announce
@@ -4821,9 +4821,10 @@ where
     let value = match merge(&mut streams) {
         Ok(value) => value,
         Err(e) => {
+            let deadline = Instant::now() + MERGE_ERROR_WAIT;
             return Err(streams
                 .iter_mut()
-                .find_map(|s| s.exit_failure_within(MERGE_ERROR_WAIT))
+                .find_map(|s| s.exit_failure_by(deadline))
                 .map_or(e, |f| {
                     stream::with_wrapper_hint(f, streamed.gzipped(), false)
                 }));
@@ -4867,9 +4868,10 @@ where
     let value = match merge(&mut streams) {
         Ok(value) => value,
         Err(e) => {
+            let deadline = Instant::now() + MERGE_ERROR_WAIT;
             return Err(streams
                 .iter_mut()
-                .find_map(|s| s.exit_failure_within(MERGE_ERROR_WAIT))
+                .find_map(|s| s.exit_failure_by(deadline))
                 .map_or(e, |f| {
                     stream::with_wrapper_hint(f, streamed.gzipped(), true)
                 }));
@@ -5905,7 +5907,11 @@ fn process_se_chunk_combined_nondir_tagged(
         &converted.path,
     )?;
     drive_merge_combined_nondir_tagged(input, &mut stream, config, genome, refid, sinks, counters)
-        .map_err(|e| stream.exit_failure_within(MERGE_ERROR_WAIT).unwrap_or(e))?;
+        .map_err(|e| {
+            stream
+                .exit_failure_by(Instant::now() + MERGE_ERROR_WAIT)
+                .unwrap_or(e)
+        })?;
     check_merged(
         [(stream.exit_failure(), stream.stopped_at())],
         &read_file,
@@ -7356,7 +7362,12 @@ fn streamed_spill(
         convert::temp_dir_prefix(&config.output.temp_dir)?,
         stream::spill_name(&converted)
     ));
-    File::create(&path)?;
+    File::create(&path).map_err(|e| {
+        AlignerError::Validation(format!(
+            "cannot create the pass-1 spill {}: {e}",
+            path.display()
+        ))
+    })?;
     Ok(RemoveOnDrop(path))
 }
 
@@ -8798,7 +8809,11 @@ fn process_pe_chunk_combined_nondir_tagged(
         sinks,
         counters,
     )
-    .map_err(|e| stream.exit_failure_within(MERGE_ERROR_WAIT).unwrap_or(e))?;
+    .map_err(|e| {
+        stream
+            .exit_failure_by(Instant::now() + MERGE_ERROR_WAIT)
+            .unwrap_or(e)
+    })?;
     check_merged(
         [(stream.exit_failure(), stream.stopped_at())],
         &format!("{} and {}", read_1.display(), read_2.display()),

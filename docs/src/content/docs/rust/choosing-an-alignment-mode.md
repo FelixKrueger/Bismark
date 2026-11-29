@@ -83,8 +83,8 @@ The combined index is **opt-in and never silent**; it trades exact reproduction 
 
 - **Byte-identical to Perl `v0.25.1`** (apart from the version string) → only the **standard** per-strand modes.
 - **Concordance-gated** (benign ~0.01–0.04 % churn versus the faithful result, almost all
-  unique↔ambiguous flips at cross-sub-genome ties) → `--combined_index` (parallel) **and**
-  `--combined_index_sequential`, which are byte-identical *to each other*.
+  unique↔ambiguous flips at cross-sub-genome ties) → `--combined_index_parallel` **and**
+  `--combined_index_sequential` (the default), which are byte-identical *to each other*.
 - **Not decision-equivalent** (the above, plus a tiny RNG-perturbed reassignment) →
   `--combined_index_single_pass`.
 

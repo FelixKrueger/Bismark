@@ -176,7 +176,8 @@ fn inner(mode: &str, n: usize) -> (String, String) {
 }
 
 /// A wrapper-like fake `bowtie2`: it runs `ct_mode` on C→T (and tagged) input and
-/// `ga_mode` on G→A input, and logs `start <pass> <index> <pid>` and `end <pass> <rc>`.
+/// `ga_mode` on G→A input. It logs `wrapper <pid>` (and `alive <pid>` for any earlier
+/// wrapper not yet reaped), `start <pass> <index> <inner pid>` and `end <pass> <rc>`.
 fn make_fake_bowtie2(dir: &Path, ct_mode: &str, ga_mode: &str, n: usize, log: &Path) {
     let (ct_se, ct_pe) = inner(ct_mode, n);
     let (ga_se, ga_pe) = inner(ga_mode, n);
@@ -483,7 +484,7 @@ impl Outcome {
         }
     }
 
-    /// The fake's `start`/`end` log as `(event, pass)` pairs, in order.
+    /// The fake's log as `(event, pass or pid)` pairs, in order.
     fn events(&self) -> Vec<(&str, &str)> {
         self.log
             .lines()
@@ -865,6 +866,14 @@ fn a_leftover_record_fails_in_both_modes() {
             let o = Run::split("extra", ga, layout, extra).go();
             o.assert_failure(1);
             assert!(o.stderr.contains("stop matching"), "{}", o.ctx());
+            if model == SEQUENTIAL {
+                // The replay check names the spilled record, without the "of <sent>".
+                let at = match layout {
+                    Layout::Se => "at read 51;",
+                    Layout::Pe => "at pair 51;",
+                };
+                assert!(o.stderr.contains(at), "{}", o.ctx());
+            }
             if streamed(extra) {
                 assert!(o.stderr.contains("--no_stream_converted"), "{}", o.ctx());
             }

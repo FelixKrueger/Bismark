@@ -942,8 +942,8 @@ pub(crate) fn convert_pe_tagged_interleaved_lockstep(
         }
 
         // Emit the `__CT` pair then the `__GA` pair (base-id contiguous). Per tag: mate 1
-        // → `-1` file, mate 2 → `-2` file. The tag goes BEFORE the mate suffix (the
-        // load-bearing placement — see the doc comment). `convert_one` uppercases then
+        // → `-1` file, mate 2 → `-2` file. The tag goes BEFORE the mate suffix
+        // (`<base>__CT/1/1`). `convert_one` uppercases then
         // substitutes, preserving the seq's own \n; plus/qual are written verbatim (FastQ).
         //   __CT pass: mate1 C→T, mate2 G→A (→ OT/OB).
         //   __GA pass: mate1 G→A, mate2 C→T (→ CTOT/CTOB).
@@ -1653,8 +1653,8 @@ mod tests {
         (cr, out)
     }
 
-    /// The single-end tagged loop as it stood before `convert_tagged_into`, over
-    /// in-memory input; the oracle for the golden-bytes test below.
+    /// Reference single-end tagged bytes, without the input checks, over in-memory
+    /// input; the oracle for the golden-bytes test below.
     fn se_tagged_reference(input: &[u8], o: &ConvertOptions, fasta: bool) -> Vec<u8> {
         let mut reader = input;
         let mut out = Vec::new();
@@ -1700,7 +1700,7 @@ mod tests {
         out
     }
 
-    /// `convert_se_tagged_interleaved` writes the pre-refactor bytes for `--skip`,
+    /// `convert_se_tagged_interleaved` writes the reference bytes for `--skip`,
     /// `--upto`, `--icpc`, gzipped input, `--gzip` output and FastA.
     #[test]
     fn se_tagged_matches_the_reference_loop() {
@@ -1758,11 +1758,13 @@ mod tests {
         let (m1, m2) = convert_pe_tagged_interleaved(&p1, &p2, &td, &o, false).unwrap();
         assert_eq!((m1.count, m2.count), (3, 2));
         let records = |cr: &ConvertedReads| {
-            std::fs::read(&cr.path)
+            let lines = std::fs::read(&cr.path)
                 .unwrap()
-                .split(|&b| b == b'\n')
-                .count()
-                / 4
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            assert_eq!(lines % 4, 0, "{}", cr.name);
+            lines / 4
         };
         assert_eq!(
             (records(&m1), records(&m2)),

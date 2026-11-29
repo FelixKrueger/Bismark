@@ -2236,4 +2236,58 @@ mod tests {
         assert!(name.ends_with(".fastq"), "{name}");
         assert!(name.len() < 200, "got {} bytes", name.len());
     }
+
+    #[test]
+    fn spill_names_are_capped_distinct_and_keep_short_names() {
+        let pid = std::process::id();
+        let short = spill_name("r_1.fq_C_to_T.fastq");
+        assert!(
+            short.starts_with(&format!("r_1.fq_C_to_T.fastq.{pid}."))
+                && short.ends_with(".ct_pass.sam.gz"),
+            "{short}"
+        );
+        assert_ne!(
+            short,
+            spill_name("r_1.fq_C_to_T.fastq"),
+            "one name per call"
+        );
+        let long = spill_name(&"é".repeat(200));
+        assert!(long.ends_with(".ct_pass.sam.gz"), "{long}");
+        assert!(long.len() < 200, "got {} bytes", long.len());
+    }
+
+    /// A paired tagged source names tagged pairs.
+    #[test]
+    fn finish_checked_names_tagged_pairs() {
+        let tmp = TempDir::new().unwrap();
+        let mut sources = Vec::new();
+        for (name, kind, suffix) in [
+            ("r_1.fastq", ConvKind::Ct, &b"/1/1"[..]),
+            ("r_2.fastq", ConvKind::Ga, &b"/2/2"[..]),
+        ] {
+            let input = tmp.path().join(name);
+            std::fs::write(&input, b"@r1\nACGT\n+\nIIII\n@r2\nACGT\n+\nIIII\n").unwrap();
+            sources.push(ConvSource::tagged(&input, kind, suffix));
+        }
+        let streamed =
+            StreamedConversion::start(tmp.path(), false, &opts(), &sources, &[0, 1]).unwrap();
+        let paths: Vec<PathBuf> = (0..2).map(|c| streamed.path(c).to_path_buf()).collect();
+        let e = Emitted {
+            records: 3,
+            unconsumed: 0,
+        };
+        let err = within(60, move || {
+            let readers: Vec<_> = paths
+                .into_iter()
+                .map(|p| std::thread::spawn(move || std::fs::read(p).unwrap()))
+                .collect();
+            for r in readers {
+                r.join().unwrap();
+            }
+            streamed.finish_checked(&[(0, e), (1, e)], true)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("returned 3 of 4 tagged pairs"), "{err}");
+    }
 }
