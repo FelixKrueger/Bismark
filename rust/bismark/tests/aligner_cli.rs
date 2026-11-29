@@ -6707,8 +6707,8 @@ esac
     write_exec(&dir.join("bowtie2"), script);
 }
 
-/// Never-silent fail-closed: a non-zero pass-1 (C→T) Bowtie 2 exit aborts the run at
-/// `ct_stream.finish()?` (the §3 edge / RSS-boundary guard), not silently.
+/// Never-silent fail-closed: a non-zero pass-1 (C→T) Bowtie 2 exit aborts the run
+/// before pass 2 is spawned, streamed or from files.
 #[cfg(unix)]
 #[test]
 fn combined_index_sequential_pass1_nonzero_exit_dies() {
@@ -6717,25 +6717,31 @@ fn combined_index_sequential_pass1_nonzero_exit_dies() {
     let bins = TempDir::new().unwrap();
     make_fake_bowtie2_combined_nondir_ct_fails(bins.path());
     let read = write_reads_ids(genome.path(), "reads.fq", &["r_ot"]);
-    let temp = TempDir::new().unwrap();
-    let outdir = TempDir::new().unwrap();
 
-    bin()
-        .arg("--combined_index")
-        .arg("--non_directional")
-        .arg("--combined_index_sequential")
-        .arg("--genome")
-        .arg(genome.path())
-        .arg("--path_to_bowtie2")
-        .arg(bins.path())
-        .arg("--temp_dir")
-        .arg(temp.path())
-        .arg("--output_dir")
-        .arg(outdir.path())
-        .arg(&read)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("exited unsuccessfully"));
+    for (mode, message) in [
+        (None, "without reading its converted reads"),
+        (Some("--no_stream_converted"), "exited unsuccessfully"),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let outdir = TempDir::new().unwrap();
+        bin()
+            .arg("--combined_index")
+            .arg("--non_directional")
+            .arg("--combined_index_sequential")
+            .args(mode)
+            .arg("--genome")
+            .arg(genome.path())
+            .arg("--path_to_bowtie2")
+            .arg(bins.path())
+            .arg("--temp_dir")
+            .arg(temp.path())
+            .arg("--output_dir")
+            .arg(outdir.path())
+            .arg(&read)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message));
+    }
 }
 
 /// Scope guard (never-silent): `--combined_index_sequential` requires `--combined_index
@@ -8376,6 +8382,41 @@ fn combined_index_streams_identically_for_every_single_pass_library() {
         make_fake_bowtie2_pe_combined_pbat,
         &["--pbat"],
         &pe_pbat,
+        true,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_index_streams_identically_for_every_non_directional_model() {
+    let se = ["r_ot", "r_ctot", "r_ctob", "r_keep", "r_miss"];
+    let pe = ["r_ot", "r_ctot", "r_ctob", "r_miss"];
+    for model in [&[][..], &["--combined_index_parallel"]] {
+        let library: Vec<&str> = ["--non_directional"].iter().chain(model).copied().collect();
+        assert_combined_fake_streams_identically(
+            make_fake_bowtie2_combined_nondir,
+            &library,
+            &se,
+            false,
+        );
+        assert_combined_fake_streams_identically(
+            make_fake_bowtie2_pe_combined_nondir,
+            &library,
+            &pe,
+            true,
+        );
+    }
+    let tagged = ["--non_directional", "--combined_index_single_pass"];
+    assert_combined_fake_streams_identically(
+        make_fake_bowtie2_combined_nondir_tagged,
+        &tagged,
+        &se,
+        false,
+    );
+    assert_combined_fake_streams_identically(
+        make_fake_bowtie2_pe_combined_nondir_tagged,
+        &tagged,
+        &pe,
         true,
     );
 }

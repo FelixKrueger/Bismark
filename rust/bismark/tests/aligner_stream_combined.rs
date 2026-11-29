@@ -1,9 +1,10 @@
-//! Streaming the converted reads into the combined-index Bowtie 2 instance.
+//! Streaming the converted reads into the combined-index Bowtie 2 instances, for
+//! every combined model.
 //!
 //! The fake `bowtie2` behaves like the wrapper script (it runs an inner process and
 //! reports a signal death) and picks its behaviour from the conversion it reads (C→T
-//! or G→A). Each case runs streamed and with `--no_stream_converted` unless only the
-//! streamed path can detect it.
+//! or tagged, G→A). Each case runs streamed and with `--no_stream_converted` unless
+//! only the streamed path can detect it.
 #![cfg(unix)]
 
 use std::fs;
@@ -86,13 +87,23 @@ fn se_inner(mode: &str, n: usize) -> String {
             r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); print id {un}; fflush(); system("sleep 1") }}' "$u""#
         ),
         "late_oom" => r#"sh -c 'head -n 40 "$0" > /dev/null; kill -9 $$' "$u""#.to_string(),
+        // Five records out, then killed.
+        "emit_oom" => r#"sh -c 'awk "NR%4==1 && NR<20 { print substr(\$1, 2) \"\t4\t*\t0\t0\t*\t*\t0\t0\t*\tI\"; fflush() }" "$0"; kill -9 $$' "$u""#.to_string(),
+        // A record the merge rejects, two more to close its group, then alive until killed.
         "abort" => format!(
-            r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); if (NR == 1) print id "\t0\tchr1_CT_converted\t1\t255\t6M\t*\t0\t0\tACGTAC\tFFFFFF"; else print id {un}; fflush(); system("sleep 1") }}' "$u""#
+            r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); if (NR == 1) print id "\t0\tchr1_CT_converted\t1\t255\t6M\t*\t0\t0\tACGTAC\tFFFFFF"; else print id {un}; fflush(); if (NR == 9) {{ system("sleep 30"); exit }} }}' "$u""#
         ),
         // `-k 2`: a primary alignment plus a secondary runner-up per read.
         "k2" | "k2_partial" => format!(
             r#"awk 'NR%4==1 {{ c++; if (c <= {keep}) {{ id=$1; sub(/^@/,"",id); print id "\t0\tchr1_CT_converted\t1\t255\t6M\t*\t0\t0\tACGTAC\tFFFFFF\tAS:i:0\tMD:Z:6"; print id "\t256\tchr1_CT_converted\t9\t255\t6M\t*\t0\t0\tACGTAC\tFFFFFF\tAS:i:-6\tMD:Z:6" }} }}' "$u""#,
             keep = if mode == "k2" { n } else { n / 2 }
+        ),
+        // Tagged input: drop every `__GA` half, or strip the tags.
+        "drop_ga" => format!(
+            r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); if (id !~ /__GA$/) print id {un} }}' "$u""#
+        ),
+        "untag" => format!(
+            r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); sub(/__(CT|GA)$/,"",id); print id {un} }}' "$u""#
         ),
         other => common_inner(other),
     }
@@ -122,13 +133,20 @@ fn pe_inner(mode: &str, n: usize) -> String {
             r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; for (i = 0; i < 4; i++) getline l < m2; {pair}; fflush(); system("sleep 1") }}' "$m1""#
         ),
         "late_oom" => r#"sh -c 'head -n 40 "$0" > /dev/null; head -n 40 "$1" > /dev/null; kill -9 $$' "$m1" "$m2""#.to_string(),
+        "emit_oom" => r#"sh -c 'awk "NR%4==1 && NR<20 { id = substr(\$1, 2); sub(/\\/1\\/1\$/, \"\", id); print id \"/1\t77\t*\t0\t0\t*\t*\t0\t0\t*\tI\"; print id \"/2\t141\t*\t0\t0\t*\t*\t0\t0\t*\tI\"; fflush() }" "$0"; kill -9 $$' "$m1""#.to_string(),
         "abort" => format!(
-            r#"awk 'NR%4==1 {{ {id}; if (NR == 1) {{ print id "/1\t99\tchr1_CT_converted\t1\t255\t6M\t=\t1\t6\tACGTAC\tFFFFFF"; print id "/2\t147\tchr1_CT_converted\t1\t255\t6M\t=\t1\t-6\tACGTAC\tFFFFFF" }} else {{ {pair} }}; fflush(); system("sleep 1") }}' "$m1""#
+            r#"awk 'NR%4==1 {{ {id}; if (NR == 1) {{ print id "/1\t99\tchr1_CT_converted\t1\t255\t6M\t=\t1\t6\tACGTAC\tFFFFFF"; print id "/2\t147\tchr1_CT_converted\t1\t255\t6M\t=\t1\t-6\tACGTAC\tFFFFFF" }} else {{ {pair} }}; fflush(); if (NR == 9) {{ system("sleep 30"); exit }} }}' "$m1""#
         ),
         // `-k 2`: a primary pair plus a secondary runner-up pair (0x100 on both mates).
         "k2" | "k2_partial" => format!(
             r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; c++; if (c <= {keep}) {{ print id "/1\t99\tchr1_CT_converted\t1\t255\t6M\t=\t1\t6\tACGTAC\tFFFFFF\tAS:i:0\tMD:Z:6"; print id "/2\t147\tchr1_CT_converted\t1\t255\t6M\t=\t1\t-6\tACGTAC\tFFFFFF\tAS:i:0\tMD:Z:6"; print id "/1\t355\tchr1_CT_converted\t9\t255\t6M\t=\t9\t6\tACGTAC\tFFFFFF\tAS:i:-6\tMD:Z:6"; print id "/2\t403\tchr1_CT_converted\t9\t255\t6M\t=\t9\t-6\tACGTAC\tFFFFFF\tAS:i:-6\tMD:Z:6" }} }} END {{ while ((getline l < m2) > 0) {{}} }}' "$m1""#,
             keep = if mode == "k2" { n } else { n / 2 }
+        ),
+        "drop_ga" => format!(
+            r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; if (id !~ /__GA$/) {{ {pair} }} }} END {{ while ((getline l < m2) > 0) {{}} }}' "$m1""#
+        ),
+        "untag" => format!(
+            r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; sub(/__(CT|GA)$/,"",id); {pair} }} END {{ while ((getline l < m2) > 0) {{}} }}' "$m1""#
         ),
         other => common_inner(other),
     }
@@ -201,6 +219,10 @@ struct Outcome {
     temp_left: Vec<String>,
     streamed: bool,
     log: String,
+    /// Aligner instances a successful run starts.
+    instances: usize,
+    /// Reads per input.
+    n: usize,
     _dirs: Vec<TempDir>,
 }
 
@@ -219,8 +241,12 @@ struct Run<'a> {
     extra: &'a [&'a str],
     /// Write the read file(s) as a `.gz` cut off halfway.
     gz_truncated: bool,
+    /// With `gz_truncated`, cut off mate 1 only.
+    r1_only: bool,
     /// Name the first read with the reserved single-pass tag.
     tag_collision: bool,
+    /// Give mate 2 half as many reads as mate 1.
+    r2_short: bool,
 }
 
 impl<'a> Run<'a> {
@@ -232,7 +258,17 @@ impl<'a> Run<'a> {
             n: 50,
             extra,
             gz_truncated: false,
+            r1_only: false,
             tag_collision: false,
+            r2_short: false,
+        }
+    }
+
+    /// Run `mode` on the C→T (and tagged) pass and `ga_mode` on the G→A pass.
+    fn split(mode: &'a str, ga_mode: &'a str, layout: Layout, extra: &'a [&'a str]) -> Self {
+        Run {
+            ga_mode: Some(ga_mode),
+            ..Run::new(mode, layout, extra)
         }
     }
 
@@ -246,8 +282,8 @@ impl<'a> Run<'a> {
         let ga_mode = self.ga_mode.unwrap_or(self.mode);
         make_fake_bowtie2(bins.path(), self.mode, ga_mode, self.n, &log);
 
-        let write = |name: &str| -> PathBuf {
-            let mut fq = fastq(self.n, self.mode.starts_with("k2"));
+        let write = |name: &str, n: usize| -> PathBuf {
+            let mut fq = fastq(n, self.mode.starts_with("k2"));
             if self.tag_collision {
                 fq = fq.replacen("@r0\n", "@r0__CT\n", 1);
             }
@@ -258,7 +294,12 @@ impl<'a> Run<'a> {
                 enc.write_all(fq.as_bytes()).unwrap();
                 let gz = enc.finish().unwrap();
                 let p = work.path().join(format!("{name}.fq.gz"));
-                fs::write(&p, &gz[..gz.len() / 2]).unwrap();
+                let keep = if self.r1_only && name == "r2" {
+                    gz.len()
+                } else {
+                    gz.len() / 2
+                };
+                fs::write(&p, &gz[..keep]).unwrap();
                 p
             } else {
                 let p = work.path().join(format!("{name}.fq"));
@@ -281,10 +322,14 @@ impl<'a> Run<'a> {
             .arg(work.path());
         match self.layout {
             Layout::Se => {
-                cmd.arg(write("reads"));
+                cmd.arg(write("reads", self.n));
             }
             Layout::Pe => {
-                cmd.arg("-1").arg(write("r1")).arg("-2").arg(write("r2"));
+                let n2 = if self.r2_short { self.n / 2 } else { self.n };
+                cmd.arg("-1")
+                    .arg(write("r1", self.n))
+                    .arg("-2")
+                    .arg(write("r2", n2));
             }
         }
         let start = Instant::now();
@@ -309,6 +354,8 @@ impl<'a> Run<'a> {
                     temp_left,
                     streamed: streamed(self.extra),
                     log: fs::read_to_string(&log).unwrap_or_default(),
+                    instances: instances(self.extra),
+                    n: self.n,
                     _dirs: vec![genome, bins, work, temp],
                 };
             }
@@ -331,14 +378,15 @@ impl Outcome {
         )
     }
 
-    /// A streamed run leaves nothing in `--temp_dir`; a file run leaves no FIFO.
+    /// A streamed run leaves nothing in `--temp_dir`; a file run leaves no FIFO and
+    /// no sequential pass-1 spill.
     fn assert_temp_clean(&self) {
         let left: Vec<&String> = if self.streamed {
             self.temp_left.iter().collect()
         } else {
             self.temp_left
                 .iter()
-                .filter(|n| n.contains(".fifo"))
+                .filter(|n| n.contains(".fifo") || n.contains("ct_pass"))
                 .collect()
         };
         assert!(
@@ -350,6 +398,14 @@ impl Outcome {
 
     /// Every inner aligner process the fake started has gone (or is a zombie).
     fn assert_children_gone(&self) {
+        let me = Command::new("ps")
+            .args(["-o", "stat=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("ps");
+        assert!(
+            !String::from_utf8_lossy(&me.stdout).trim().is_empty(),
+            "ps cannot see this test's own process"
+        );
         for pid in self.log.lines().filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
             (w.first() == Some(&"start"))
@@ -373,9 +429,16 @@ impl Outcome {
         }
     }
 
-    /// Every aligner instance was pointed at the combined index.
+    /// The run started its expected number of aligner instances, each on the
+    /// combined index.
     fn assert_combined_index(&self) {
-        for l in self.log.lines().filter(|l| l.starts_with("start")) {
+        let starts: Vec<&str> = self
+            .log
+            .lines()
+            .filter(|l| l.starts_with("start"))
+            .collect();
+        assert_eq!(starts.len(), self.instances, "{}", self.ctx());
+        for l in starts {
             assert!(l.contains("BS_combined"), "{l}\n{}", self.ctx());
         }
     }
@@ -395,19 +458,49 @@ impl Outcome {
             );
         } else {
             assert!(
-                self.stderr.contains("Created") && self.stderr.contains("version of"),
+                self.stderr.contains("Created")
+                    && (self.stderr.contains("converted version")
+                        || self
+                            .stderr
+                            .contains("conversion-tagged interleaved version"))
+                    && self
+                        .stderr
+                        .contains("converted reads: written to the temp dir as files"),
                 "the file arm must write its converted reads\n{}",
                 self.ctx()
             );
         }
     }
 
+    /// The fake's `start`/`end` log as `(event, pass)` pairs, in order.
+    fn events(&self) -> Vec<(&str, &str)> {
+        self.log
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                Some((w.next()?, w.next()?))
+            })
+            .collect()
+    }
+
+    fn position(&self, event: (&str, &str)) -> Option<usize> {
+        self.events().iter().position(|&e| e == event)
+    }
+
     /// A run that succeeded, said how it ran, and left nothing behind.
     fn assert_success(&self) {
         assert_eq!(self.code, 0, "{}", self.ctx());
+        if self.n <= 1000 {
+            assert!(self.elapsed < PROMPT, "{}", self.ctx());
+        }
         self.assert_banners();
         self.assert_combined_index();
-        self.assert_temp_clean();
+        assert!(
+            self.temp_left.is_empty(),
+            "left in --temp_dir: {:?}\n{}",
+            self.temp_left,
+            self.ctx()
+        );
         self.assert_children_gone();
     }
 
@@ -427,6 +520,15 @@ fn streamed(extra: &[&str]) -> bool {
     !extra.contains(&"--no_stream_converted")
 }
 
+/// One instance, or two for the sequential and parallel non-directional models.
+fn instances(extra: &[&str]) -> usize {
+    if extra.contains(&"--non_directional") && !extra.contains(&"--combined_index_single_pass") {
+        2
+    } else {
+        1
+    }
+}
+
 fn assert_killed(o: &Outcome) {
     o.assert_failure(137);
     assert!(
@@ -436,43 +538,78 @@ fn assert_killed(o: &Outcome) {
     );
 }
 
-/// The library and layout cells this file covers.
-fn layouts() -> [(Layout, &'static [&'static str]); 4] {
-    [
-        (Layout::Se, &[]),
-        (Layout::Se, &["--pbat"]),
-        (Layout::Pe, &[]),
-        (Layout::Pe, &["--pbat"]),
-    ]
+type Model = &'static [&'static str];
+
+const DIRECTIONAL: Model = &[];
+const PBAT: Model = &["--pbat"];
+/// The non-directional default.
+const SEQUENTIAL: Model = &["--non_directional"];
+const PARALLEL: Model = &["--non_directional", "--combined_index_parallel"];
+const SINGLE_PASS: Model = &["--non_directional", "--combined_index_single_pass"];
+
+const EVERY_MODEL: [Model; 5] = [DIRECTIONAL, PBAT, SEQUENTIAL, PARALLEL, SINGLE_PASS];
+/// The models whose fake output carries no conversion tag.
+const UNTAGGED: [Model; 4] = [DIRECTIONAL, PBAT, SEQUENTIAL, PARALLEL];
+
+/// Each model, single- and paired-end.
+fn layouts(models: &[Model]) -> Vec<(Layout, Model)> {
+    models
+        .iter()
+        .flat_map(|&m| [(Layout::Se, m), (Layout::Pe, m)])
+        .collect()
 }
 
 fn with_mode<'a>(library: &'a [&'a str], mode: &'a [&'a str]) -> Vec<&'a str> {
     library.iter().chain(mode).copied().collect()
 }
 
-/// Run `f` for every layout cell in both modes.
-fn each_cell(mut f: impl FnMut(Layout, &[&str])) {
-    for (layout, library) in layouts() {
+/// Run `f` for every layout of `models` in both modes.
+fn each_cell(models: &[Model], mut f: impl FnMut(Layout, &[&str])) {
+    for (layout, library) in layouts(models) {
         for mode in MODES {
             f(layout, &with_mode(library, mode));
         }
     }
 }
 
+fn unit(layout: Layout) -> &'static str {
+    match layout {
+        Layout::Se => "reads",
+        Layout::Pe => "pairs",
+    }
+}
+
 #[test]
 fn a_clean_run_streams_or_writes_files_as_asked() {
-    each_cell(|layout, extra| Run::new("ok", layout, extra).go().assert_success());
+    each_cell(&EVERY_MODEL, |layout, extra| {
+        let o = Run::new("ok", layout, extra).go();
+        o.assert_success();
+        assert!(
+            !o.stderr.contains("read the converted reads as files"),
+            "no combined model falls back to files\n{}",
+            o.ctx()
+        );
+    });
 }
 
 #[test]
 fn an_aligner_that_fails_before_reading_exits_1() {
-    each_cell(|layout, extra| Run::new("fail", layout, extra).go().assert_failure(1));
+    each_cell(&EVERY_MODEL, |layout, extra| {
+        let o = Run::new("fail", layout, extra).go();
+        o.assert_failure(1);
+        let message = if o.streamed {
+            "without reading its converted reads"
+        } else {
+            "exited unsuccessfully"
+        };
+        assert!(o.stderr.contains(message), "{}", o.ctx());
+    });
 }
 
 #[test]
 fn an_aligner_killed_by_signal_exits_137() {
-    each_cell(|layout, extra| {
-        for fake in ["oom", "selfkill", "late_oom"] {
+    each_cell(&EVERY_MODEL, |layout, extra| {
+        for fake in ["oom", "selfkill", "late_oom", "emit_oom"] {
             assert_killed(&Run::new(fake, layout, extra).go());
         }
     });
@@ -480,7 +617,7 @@ fn an_aligner_killed_by_signal_exits_137() {
 
 #[test]
 fn misnamed_records_exit_1() {
-    each_cell(|layout, extra| {
+    each_cell(&[DIRECTIONAL, PBAT], |layout, extra| {
         let o = Run::new("misnamed", layout, extra).go();
         o.assert_failure(1);
         assert!(o.stderr.contains("stop matching"), "{}", o.ctx());
@@ -488,21 +625,29 @@ fn misnamed_records_exit_1() {
             assert!(o.stderr.contains("--no_stream_converted"), "{}", o.ctx());
         }
     });
+    // The non-directional merges check each stream's head against the input.
+    each_cell(&[SEQUENTIAL, PARALLEL], |layout, extra| {
+        let o = Run::new("misnamed", layout, extra).go();
+        o.assert_failure(1);
+        assert!(
+            o.stderr.contains("Combined non-directional")
+                && o.stderr.contains("desync")
+                && o.stderr.contains("nosuchread"),
+            "{}",
+            o.ctx()
+        );
+    });
 }
 
 /// Only the streamed path counts what the aligner returns against what it was sent.
 #[test]
 fn an_aligner_that_returns_half_its_reads_fails_when_streamed() {
-    for (layout, library) in layouts() {
+    for (layout, library) in layouts(&UNTAGGED) {
         let o = Run::new("partial", layout, library).go();
         o.assert_failure(1);
-        let unit = if matches!(layout, Layout::Pe) {
-            "pairs"
-        } else {
-            "reads"
-        };
         assert!(
-            o.stderr.contains(&format!("returned 25 of 50 {unit}")),
+            o.stderr
+                .contains(&format!("returned 25 of 50 {}", unit(layout))),
             "{}",
             o.ctx()
         );
@@ -511,7 +656,7 @@ fn an_aligner_that_returns_half_its_reads_fails_when_streamed() {
 
 #[test]
 fn an_aligner_that_writes_without_opening_its_input_does_not_stall() {
-    each_cell(|layout, extra| {
+    each_cell(&UNTAGGED, |layout, extra| {
         let mut run = Run::new("never_opens", layout, extra);
         run.n = 4000; // well past a 64 KiB pipe buffer of records
         run.go().assert_success();
@@ -520,29 +665,39 @@ fn an_aligner_that_writes_without_opening_its_input_does_not_stall() {
 
 #[test]
 fn an_aligner_that_reads_everything_before_writing_does_not_stall() {
-    each_cell(|layout, extra| {
+    each_cell(&EVERY_MODEL, |layout, extra| {
         let mut run = Run::new("slurp", layout, extra);
         run.n = 40_000; // ~9 MB of FastQ, far past the channel and pipe slack
         run.go().assert_success();
     });
 }
 
+/// The merge fails on a record while every aligner of the run is alive (the
+/// sequential model merges in its second pass).
 #[test]
-fn a_merge_error_kills_the_live_aligner() {
-    each_cell(|layout, extra| {
-        let o = Run::new("abort", layout, extra).go();
-        o.assert_failure(1);
-        assert!(
-            o.stderr.contains("Failed to extract alignment score"),
-            "{}",
-            o.ctx()
-        );
-    });
+fn a_merge_error_kills_every_live_aligner() {
+    for (model, ct, ga) in [
+        (DIRECTIONAL, "abort", "abort"),
+        (PBAT, "abort", "abort"),
+        (SEQUENTIAL, "ok", "abort"),
+        (PARALLEL, "abort", "crawl"),
+        (SINGLE_PASS, "abort", "abort"),
+    ] {
+        each_cell(&[model], |layout, extra| {
+            let o = Run::split(ct, ga, layout, extra).go();
+            o.assert_failure(1);
+            assert!(
+                o.stderr.contains("Failed to extract alignment score"),
+                "{}",
+                o.ctx()
+            );
+        });
+    }
 }
 
 #[test]
 fn a_truncated_gzip_input_fails_on_the_input() {
-    each_cell(|layout, extra| {
+    each_cell(&EVERY_MODEL, |layout, extra| {
         let mut run = Run::new("ok", layout, extra);
         run.n = 20_000;
         run.gz_truncated = true;
@@ -557,9 +712,35 @@ fn a_truncated_gzip_input_fails_on_the_input() {
     });
 }
 
+/// With only mate 1 truncated, the fake sees a long `-2` and exits 3; the run still
+/// reports the input error.
+#[test]
+fn a_truncated_first_mate_fails_on_the_input() {
+    for (_, library) in layouts(&EVERY_MODEL)
+        .into_iter()
+        .filter(|(l, _)| matches!(l, Layout::Pe))
+    {
+        for mode in MODES {
+            let extra = with_mode(library, mode);
+            let mut run = Run::new("ok", Layout::Pe, &extra);
+            run.n = 20_000;
+            run.gz_truncated = true;
+            run.r1_only = true;
+            let o = run.go();
+            o.assert_failure(1);
+            assert!(
+                o.stderr
+                    .contains("error: I/O error: unexpected end of file"),
+                "the error must be the input's\n{}",
+                o.ctx()
+            );
+        }
+    }
+}
+
 #[test]
 fn an_empty_input_succeeds() {
-    each_cell(|layout, extra| {
+    each_cell(&EVERY_MODEL, |layout, extra| {
         let mut run = Run::new("ok", layout, extra);
         run.n = 0;
         run.go().assert_success();
@@ -574,41 +755,172 @@ fn secondary_alignments_do_not_hide_a_short_stream() {
         Run::new("k2", layout, &[]).go().assert_success();
         let short = Run::new("k2_partial", layout, &[]).go();
         short.assert_failure(1);
-        let unit = if matches!(layout, Layout::Pe) {
-            "pairs"
-        } else {
-            "reads"
-        };
         assert!(
-            short.stderr.contains(&format!("returned 25 of 50 {unit}")),
+            short
+                .stderr
+                .contains(&format!("returned 25 of 50 {}", unit(layout))),
             "{}",
             short.ctx()
         );
     }
 }
 
-/// The non-directional combined models still write their converted reads as files.
+/// The non-directional models stream every pass, so none writes a converted file.
 #[test]
-fn the_non_directional_models_still_use_files() {
-    for model in [
-        &["--non_directional"][..],
-        &["--non_directional", "--combined_index_parallel"],
-        &["--non_directional", "--combined_index_single_pass"],
-    ] {
-        for layout in [Layout::Se, Layout::Pe] {
-            let o = Run::new("ok", layout, model).go();
-            assert_eq!(o.code, 0, "{model:?} {}", o.ctx());
-            assert!(
-                o.stderr
-                    .contains("converted reads: written to the temp dir as files")
-                    && o.stderr.contains(
-                        "non-directional combined-index models read the converted reads as files"
-                    )
-                    && o.stderr.contains("Created"),
-                "{model:?}\n{}",
-                o.ctx()
-            );
-            o.assert_combined_index();
+fn the_non_directional_models_stream_every_pass() {
+    for (layout, model) in layouts(&[SEQUENTIAL, PARALLEL, SINGLE_PASS]) {
+        let o = Run::new("ok", layout, model).go();
+        o.assert_success();
+        let passes = if model == SINGLE_PASS { 1 } else { 2 };
+        let per_pass = if matches!(layout, Layout::Pe) { 2 } else { 1 };
+        assert_eq!(
+            o.stderr.matches("no temp file written").count(),
+            passes * per_pass,
+            "one Streamed banner per converted input\n{}",
+            o.ctx()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// --combined_index_parallel: two instances at once
+// ---------------------------------------------------------------------------
+
+/// The #1300 shape: one instance fails before reading while its sibling crawls.
+#[test]
+fn a_failed_parallel_instance_takes_its_live_sibling_down() {
+    for (layout, model) in layouts(&[PARALLEL]) {
+        Run::split("fail", "crawl", layout, model)
+            .go()
+            .assert_failure(1);
+    }
+}
+
+#[test]
+fn a_parallel_instance_killed_by_signal_exits_137() {
+    each_cell(&[PARALLEL], |layout, extra| {
+        assert_killed(&Run::split("oom", "ok", layout, extra).go());
+        assert_killed(&Run::split("ok", "late_oom", layout, extra).go());
+    });
+}
+
+/// One instance reads all its input before writing; its sibling writes as it reads.
+#[test]
+fn a_slurping_parallel_instance_does_not_stall_its_sibling() {
+    each_cell(&[PARALLEL], |layout, extra| {
+        let mut run = Run::split("slurp", "ok", layout, extra);
+        run.n = 40_000;
+        run.go().assert_success();
+    });
+}
+
+#[test]
+fn a_parallel_instance_that_never_opens_its_input_does_not_stall() {
+    each_cell(&[PARALLEL], |layout, extra| {
+        let mut run = Run::split("never_opens", "ok", layout, extra);
+        run.n = 4000;
+        run.go().assert_success();
+    });
+}
+
+/// One instance (or the first sequential pass) returns half its reads and exits 0.
+#[test]
+fn one_short_pass_fails_when_streamed() {
+    for (layout, model) in layouts(&[PARALLEL, SEQUENTIAL]) {
+        let o = Run::split("partial", "ok", layout, model).go();
+        o.assert_failure(1);
+        assert!(
+            o.stderr
+                .contains(&format!("returned 25 of 50 {}", unit(layout))),
+            "{}",
+            o.ctx()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sequential model: pass 2 starts once pass 1 has exited
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_second_sequential_pass_starts_after_the_first_exits() {
+    each_cell(&[SEQUENTIAL], |layout, extra| {
+        let o = Run::new("ok", layout, extra).go();
+        o.assert_success();
+        let (end_ct, start_ga) = (o.position(("end", "ct")), o.position(("start", "ga")));
+        assert!(
+            end_ct.is_some() && start_ga.is_some() && end_ct < start_ga,
+            "{}",
+            o.ctx()
+        );
+    });
+}
+
+#[test]
+fn a_failed_first_sequential_pass_never_starts_the_second() {
+    each_cell(&[SEQUENTIAL], |layout, extra| {
+        for (ct, code) in [("fail", 1), ("oom", 137)] {
+            let o = Run::split(ct, "ok", layout, extra).go();
+            o.assert_failure(code);
+            assert_eq!(o.position(("start", "ga")), None, "{}", o.ctx());
         }
+    });
+}
+
+#[test]
+fn a_failed_second_sequential_pass_leaves_no_spill() {
+    each_cell(&[SEQUENTIAL], |layout, extra| {
+        for (ga, code) in [("fail", 1), ("oom", 137)] {
+            let o = Run::split("ok", ga, layout, extra).go();
+            o.assert_failure(code);
+            assert!(o.position(("start", "ga")).is_some(), "{}", o.ctx());
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The single-pass model: one tagged stream
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_broken_tagged_stream_fails_the_same_way_in_both_modes() {
+    each_cell(&[SINGLE_PASS], |layout, extra| {
+        for (fake, message) in [
+            ("drop_ga", "is missing its __CT or __GA half"),
+            ("untag", "lacks the expected __CT/__GA conversion tag"),
+        ] {
+            let o = Run::new(fake, layout, extra).go();
+            o.assert_failure(1);
+            assert!(o.stderr.contains(message), "{}", o.ctx());
+        }
+    });
+}
+
+#[test]
+fn a_read_named_like_a_tag_is_rejected_in_both_modes() {
+    each_cell(&[SINGLE_PASS], |layout, extra| {
+        let mut run = Run::new("ok", layout, extra);
+        run.tag_collision = true;
+        let o = run.go();
+        o.assert_failure(1);
+        assert!(
+            o.stderr
+                .contains("ends with the reserved combined-index conversion tag"),
+            "{}",
+            o.ctx()
+        );
+    });
+}
+
+/// Each mate is converted on its own, so mates of unequal length reach the aligner.
+#[test]
+fn unequal_tagged_mates_fail_in_both_modes() {
+    for mode in MODES {
+        let extra = with_mode(SINGLE_PASS, mode);
+        let mut run = Run::new("ok", Layout::Pe, &extra);
+        run.r2_short = true;
+        let o = run.go();
+        o.assert_failure(1);
+        assert!(o.stderr.contains("-2 is short"), "{}", o.ctx());
     }
 }

@@ -5,7 +5,13 @@
 
 ### bismark (aligner)
 
-- **`--combined_index` now streams the converted reads to Bowtie 2 through named pipes for directional and PBAT libraries, so it no longer writes `_C_to_T`/`_G_to_A` temp files there ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN)).**
+- **`--combined_index` streams the converted reads to Bowtie 2 through named pipes in every alignment model, so it writes no converted-read temp files ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN), [#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
+- **`--combined_index_single_pass` with paired-end mates of unequal length now stops with an error instead of aligning only as many pairs as the shorter file holds ([#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
+- **A Bowtie 2 killed by a signal during a `--combined_index_single_pass` run now exits 128 + N, as in every other mode ([#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
+
+### Rust library
+
+- **Breaking: `aligner::config::resolve_stream_converted` no longer takes a combined-index argument ([#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
 
 ## Bismark 3.5.1 (released 2026-11-28)
 
