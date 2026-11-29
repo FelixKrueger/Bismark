@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::OnceLock;
 
 use assert_cmd::Command;
 use bismark::aligner::cli::Cli;
@@ -145,6 +146,12 @@ fn repo_root() -> PathBuf {
 /// cached under `target/`. E. coli aligns ~51% of the test reads, so the
 /// comparison exercises real alignments.
 fn prepared_genome() -> Option<PathBuf> {
+    // Built once per test process; concurrent tests wait for the first build.
+    static GENOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    GENOME.get_or_init(build_genome).clone()
+}
+
+fn build_genome() -> Option<PathBuf> {
     let dir = repo_root().join("rust/target/tests/stream_converted_genome");
     let marker = dir.join(".prepared");
     if marker.exists() {
@@ -282,6 +289,12 @@ fn streamed_and_file_paths_produce_identical_bams() {
 
 /// [`prepared_genome`] with a combined Bowtie 2 index as well, in its own cache.
 fn prepared_combined_genome() -> Option<PathBuf> {
+    // Built once per test process; concurrent tests wait for the first build.
+    static COMBINED_GENOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    COMBINED_GENOME.get_or_init(build_combined_genome).clone()
+}
+
+fn build_combined_genome() -> Option<PathBuf> {
     let dir = repo_root().join("rust/target/tests/stream_converted_genome_combined");
     let marker = dir.join(".prepared");
     if marker.exists() {
