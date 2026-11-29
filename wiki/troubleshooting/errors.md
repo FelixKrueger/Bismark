@@ -5,7 +5,7 @@ description: The messages that stop a run (including bwa-mem3, streamed-run and 
 tags: [troubleshooting, errors, bwa-mem3, streaming, output-names]
 page_id: errors
 subject_status: current
-updated: 2026-11-28
+updated: 2026-11-29
 sources:
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/error.rs
@@ -21,13 +21,13 @@ sources:
     commit: 6b6f0b4
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/mod.rs
-    commit: a96f6db
+    commit: 76b65fd
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/child_signal.rs
     commit: 51eedbc
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/stream.rs
-    commit: 3225cc7
+    commit: 76b65fd
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/parallel.rs
     commit: 3225cc7
@@ -114,7 +114,8 @@ Each row gives the start of a message that stops a run, its cause in the code, a
 | `the aligner reading <file> returned read names that stop matching the input` | The aligner's read names stopped matching the input (`check_merged` in `aligner/mod.rs`, `finish_checked` in `aligner/stream.rs`) | Check the input for CRLF line endings; in a streamed run, see the next row |
 | `… (streamed run; if an aligner wrapper … use --no_stream_converted)` | An aligner instance failed in a streamed run; the suffix is added to such an error unless it already names `--no_stream_converted` (`with_wrapper_hint` in `aligner/stream.rs`) | Read the message before the suffix first. If a wrapper or another process reads the input before the aligner, re-run with `--no_stream_converted`; for gzipped input, also check it with `gzip -t` |
 | `<fifo> is still held open by a process that does not read it` | At the end of a streamed run, something kept a converted-read FIFO open without reading it (`finish_checked` in `aligner/stream.rs`) | Re-run with `--no_stream_converted` |
-| `the aligner reading <file> returned <n> of <m> reads` (or `pairs`) | An aligner instance returned fewer records than it was sent (`finish_checked`) | Check the aligner's own error output; re-run with `--no_stream_converted` if a wrapper reads the input |
+| `the aligner reading <file> returned <n> of <m> reads` (or `pairs`; `tagged reads`/`tagged pairs` with `--combined_index_single_pass`, which sends 2 records per read) | An aligner instance returned fewer records than it was sent (`finish_checked`) | Check the aligner's own error output; re-run with `--no_stream_converted` if a wrapper reads the input |
+| `cannot create the pass-1 spill <path>` | A streamed sequential `--combined_index` run could not create its pass-1 spill in `--temp_dir`, checked before pass 1 starts (`streamed_spill` in `aligner/mod.rs`) | Free or fix the temp folder, or point `--temp_dir` elsewhere |
 | `mkfifo <path> failed` | A FIFO could not be made in `--temp_dir` during the run (`mkfifo` in `aligner/stream.rs`) | Free or fix the temp folder, or use `--no_stream_converted` |
 | `an aligner instance exited (<status>) without reading its converted reads from <fifo>` | In a streamed run, an aligner instance exited with an error before it opened its FIFO (`await_readers` in `aligner/stream.rs`) | Read the aligner's own error output, which names the cause |
 | `the conversion passes over <file> disagree` | Each aligner instance reads its own conversion pass over the input; two passes over one file counted different records, so the file changed during the run (`fold_by_source` in `aligner/stream.rs`) | Re-run on a finished file that nothing writes to |

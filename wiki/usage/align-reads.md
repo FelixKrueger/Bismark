@@ -12,13 +12,13 @@ sources:
     commit: d48c830
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/config.rs
-    commit: 7f0439c
+    commit: 76b65fd
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/options.rs
     commit: d48c830
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/mod.rs
-    commit: 7f0439c
+    commit: 76b65fd
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/report.rs
     commit: d48c830
@@ -27,7 +27,7 @@ sources:
     commit: a199ad4
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/stream.rs
-    commit: a199ad4
+    commit: 76b65fd
   - repo: FelixKrueger/Bismark
     path: rust/bismark/src/aligner/parallel.rs
     commit: a199ad4
@@ -102,13 +102,13 @@ Each read file is converted (C→T, G→A) before it is aligned. By default the 
 
 | Run | Converted reads |
 |---|---|
-| Bowtie 2 or minimap2, including `--combined_index` with Bowtie 2 for directional and PBAT libraries (`process_se_chunk_combined_streamed`, `process_pe_chunk_combined_streamed` in `aligner/mod.rs`) | Streamed through FIFOs |
+| Bowtie 2 or minimap2, including every `--combined_index` model with Bowtie 2 (the `process_*_chunk_combined*_streamed` drivers in `aligner/mod.rs`) | Streamed through FIFOs |
 | rammap, in-process backend, FastQ input | Passed in memory |
 | `--no_stream_converted` | Written to `--temp_dir` as files |
-| HISAT2, the non-directional `--combined_index` models (sequential, `--combined_index_parallel`, `--combined_index_single_pass`), rammap through the external binary (`--rammap_subprocess`, FastA input, or a build without the in-process backend), or a `--temp_dir` where a FIFO cannot be made | Written as files; a `Note:` line says why (`run` in `aligner/mod.rs`) |
+| HISAT2 (also with `--combined_index`), rammap through the external binary (`--rammap_subprocess`, FastA input, or a build without the in-process backend), or a `--temp_dir` where a FIFO cannot be made | Written as files; a `Note:` line says why (`run` in `aligner/mod.rs`) |
 | `--illumina_5base` | None; the raw reads are aligned |
 
-Converted-read files are temporary: each is deleted once its input file has been aligned (`run_se` and `run_pe` in `aligner/mod.rs`). A converted file is named after its input file, `<file name>_C_to_T.fastq` or `<file name>_G_to_A.fastq` (`converted_name` in `aligner/convert.rs`). When the two files of a pair have the same file name, ignoring ASCII case, each mate's converted files also carry its number, for example `r.fq_1_C_to_T.fastq` and `r.fq_2_C_to_T.fastq`, so the mates never write to the same file (`ConvertOptions::for_pair` in `aligner/convert.rs`). `--gzip` has no effect on streamed reads. Streaming does not remove every temp file: with Bowtie 2, minimap2 or external rammap, `--multicore` above 1 writes plain input chunks `<file>.temp.<pid>.<i>` (paired-end: `<file>.temp.<pid>.<mate>.<i>`) to `--temp_dir` (`split_contiguous`, `split_contiguous_pe` in `aligner/parallel.rs`), and uBAM, unaligned CRAM or BINSEQ input is decoded to FastQ under `<temp_dir>/.bismark_ubam/<pid>.<i>/` or `.bismark_binseq/<pid>.<i>/` (`resolve_alt_inputs` in `aligner/mod.rs`).
+Converted-read files are temporary: each is deleted once its input file has been aligned (`run_se` and `run_pe` in `aligner/mod.rs`). A converted file is named after its input file, `<file name>_C_to_T.fastq` or `<file name>_G_to_A.fastq` (`converted_name` in `aligner/convert.rs`). When the two files of a pair have the same file name, ignoring ASCII case, each mate's converted files also carry its number, for example `r.fq_1_C_to_T.fastq` and `r.fq_2_C_to_T.fastq`, so the mates never write to the same file (`ConvertOptions::for_pair` in `aligner/convert.rs`). `--gzip` has no effect on streamed reads. Streaming does not remove every temp file: with Bowtie 2, minimap2 or external rammap, `--multicore` above 1 writes plain input chunks `<file>.temp.<pid>.<i>` (paired-end: `<file>.temp.<pid>.<mate>.<i>`) to `--temp_dir` (`split_contiguous`, `split_contiguous_pe` in `aligner/parallel.rs`), the sequential non-directional `--combined_index` model writes a BGZF spill of its first pass, `<C→T converted name>.<pid>.<n>.ct_pass.sam.gz` (`<C→T file>.ct_pass.sam.gz` with files), removed when the run ends, on success or failure (`streamed_spill`, `RemoveOnDrop` in `aligner/mod.rs`), and uBAM, unaligned CRAM or BINSEQ input is decoded to FastQ under `<temp_dir>/.bismark_ubam/<pid>.<i>/` or `.bismark_binseq/<pid>.<i>/` (`resolve_alt_inputs` in `aligner/mod.rs`).
 
 If something reads the converted input before the aligner does (for example an aligner wrapper script), use `--no_stream_converted`.
 
