@@ -24,14 +24,14 @@ use tempfile::TempDir;
 
 #[test]
 fn streaming_is_the_default() {
-    let s = resolve_stream_converted(false, Aligner::Bowtie2, false, false, false);
+    let s = resolve_stream_converted(false, Aligner::Bowtie2, false, false);
     assert!(s.enabled, "streaming must be the default for Bowtie 2");
     assert!(s.reason.is_none());
 }
 
 #[test]
 fn no_stream_converted_forces_files_without_a_complaint() {
-    let s = resolve_stream_converted(true, Aligner::Bowtie2, false, false, false);
+    let s = resolve_stream_converted(true, Aligner::Bowtie2, false, false);
     assert!(!s.enabled);
     assert!(
         s.reason.is_none(),
@@ -43,7 +43,7 @@ fn no_stream_converted_forces_files_without_a_complaint() {
 /// format), so it keeps files and says so.
 #[test]
 fn hisat2_falls_back_to_files_and_says_why() {
-    let s = resolve_stream_converted(false, Aligner::Hisat2, false, false, false);
+    let s = resolve_stream_converted(false, Aligner::Hisat2, false, false);
     assert!(!s.enabled);
     let reason = s
         .reason
@@ -56,12 +56,12 @@ fn hisat2_falls_back_to_files_and_says_why() {
 fn every_unsupported_mode_explains_itself() {
     for (label, s) in [
         (
-            "a non-directional combined index",
-            resolve_stream_converted(false, Aligner::Bowtie2, true, false, false),
+            "HISAT2",
+            resolve_stream_converted(false, Aligner::Hisat2, false, false),
         ),
         (
             "the subprocess rammap backend",
-            resolve_stream_converted(false, Aligner::Rammap, false, false, false),
+            resolve_stream_converted(false, Aligner::Rammap, false, false),
         ),
     ] {
         assert!(!s.enabled, "{label} cannot stream yet");
@@ -76,7 +76,7 @@ fn every_unsupported_mode_explains_itself() {
 /// stream and nothing to explain.
 #[test]
 fn five_base_has_nothing_to_stream() {
-    let s = resolve_stream_converted(false, Aligner::Minimap2, false, true, false);
+    let s = resolve_stream_converted(false, Aligner::Minimap2, true, false);
     assert!(!s.enabled);
     assert!(s.reason.is_none());
 }
@@ -85,14 +85,14 @@ fn five_base_has_nothing_to_stream() {
 /// file, no FIFO); the subprocess backend keeps files.
 #[test]
 fn in_process_rammap_takes_its_reads_in_memory() {
-    let in_memory = resolve_stream_converted(false, Aligner::Rammap, false, false, true);
+    let in_memory = resolve_stream_converted(false, Aligner::Rammap, false, true);
     assert!(
         in_memory.enabled,
         "the in-process backend needs no temp file"
     );
     assert!(in_memory.reason.is_none());
 
-    let subprocess = resolve_stream_converted(false, Aligner::Rammap, false, false, false);
+    let subprocess = resolve_stream_converted(false, Aligner::Rammap, false, false);
     assert!(!subprocess.enabled);
     assert!(
         subprocess
@@ -105,33 +105,14 @@ fn in_process_rammap_takes_its_reads_in_memory() {
 /// `--no_stream_converted` also applies to the in-process backend.
 #[test]
 fn no_stream_converted_also_turns_off_the_in_memory_path() {
-    let s = resolve_stream_converted(true, Aligner::Rammap, false, false, true);
+    let s = resolve_stream_converted(true, Aligner::Rammap, false, true);
     assert!(!s.enabled);
     assert!(s.reason.is_none());
 }
 
-/// The non-directional combined-index models name themselves in the fallback.
-#[test]
-fn non_directional_combined_index_names_itself() {
-    let s = resolve_stream_converted(false, Aligner::Bowtie2, true, false, false);
-    assert!(
-        s.reason
-            .is_some_and(|r| r.contains("non-directional combined-index")),
-        "the fallback must say which combined models read files"
-    );
-}
-
-/// HISAT2 keeps its own reason in a combined-index run.
-#[test]
-fn hisat2_combined_index_keeps_the_hisat2_reason() {
-    let s = resolve_stream_converted(false, Aligner::Hisat2, true, false, false);
-    assert!(!s.enabled);
-    assert!(s.reason.is_some_and(|r| r.contains("HISAT2")));
-}
-
 #[test]
 fn minimap2_streams() {
-    assert!(resolve_stream_converted(false, Aligner::Minimap2, false, false, false).enabled);
+    assert!(resolve_stream_converted(false, Aligner::Minimap2, false, false).enabled);
 }
 
 #[test]
@@ -409,7 +390,10 @@ fn assert_combined_ab_identical(genome: &Path, label: &str, args: &[&str]) {
         "[{label}] the streaming arm must say it streamed"
     );
     assert!(
-        files_err.contains("Created") && files_err.contains("converted version"),
+        files_err.contains("Created")
+            && (files_err.contains("converted version")
+                || files_err.contains("conversion-tagged interleaved version"))
+            && files_err.contains("converted reads: written to the temp dir as files"),
         "[{label}] the file arm must keep its original banner"
     );
 }
@@ -480,4 +464,55 @@ fn combined_index_streamed_and_file_paths_produce_identical_outputs() {
     );
     assert_combined_ab_identical(&genome, "se_fasta", &["--fasta", fa.to_str().unwrap()]);
     assert_combined_ab_identical(&genome, "se_plain", &[plain.to_str().unwrap()]);
+}
+
+#[test]
+fn combined_index_non_directional_streamed_and_file_paths_produce_identical_outputs() {
+    if !on_path("bowtie2") || !on_path("bowtie2-build") {
+        eprintln!("SKIP combined_index_non_directional: bowtie2 not on PATH");
+        return;
+    }
+    let Some(genome) = prepared_combined_genome() else {
+        eprintln!("SKIP combined_index_non_directional: genome prep failed");
+        return;
+    };
+    let root = repo_root();
+    let r1p = root.join("test_files/test_R1.fastq.gz");
+    let r2p = root.join("test_files/test_R2.fastq.gz");
+    let (r1, r2) = (r1p.to_str().unwrap(), r2p.to_str().unwrap());
+    let scratch = TempDir::new().unwrap();
+    let fa = fasta_copy(&r1p, scratch.path());
+
+    let nd = "--non_directional";
+    for (model, flags) in [
+        ("seq", &[nd][..]),
+        ("par", &[nd, "--combined_index_parallel"]),
+        ("tag", &[nd, "--combined_index_single_pass"]),
+    ] {
+        let se: Vec<&str> = flags.iter().copied().chain([r1]).collect();
+        let pe: Vec<&str> = flags.iter().copied().chain(["-1", r1, "-2", r2]).collect();
+        assert_combined_ab_identical(&genome, &format!("{model}_se"), &se);
+        assert_combined_ab_identical(&genome, &format!("{model}_pe"), &pe);
+    }
+    assert_combined_ab_identical(&genome, "seq_se_upto", &[nd, "--upto", "2000", r1]);
+    assert_combined_ab_identical(
+        &genome,
+        "seq_pe_skip_upto",
+        &[nd, "--skip", "500", "--upto", "2000", "-1", r1, "-2", r2],
+    );
+    assert_combined_ab_identical(
+        &genome,
+        "seq_se_aux",
+        &[nd, "--unmapped", "--ambiguous", r1],
+    );
+    assert_combined_ab_identical(
+        &genome,
+        "tag_se_fasta",
+        &[
+            nd,
+            "--combined_index_single_pass",
+            "--fasta",
+            fa.to_str().unwrap(),
+        ],
+    );
 }

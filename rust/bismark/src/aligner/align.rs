@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::aligner::child_signal::{self, Relay};
 
@@ -492,6 +493,14 @@ impl AlignerStream {
         self.failure()
     }
 
+    /// [`exit_failure`](Self::exit_failure), waiting no later than `deadline`.
+    pub fn exit_failure_by(&mut self, deadline: Instant) -> Option<AlignerError> {
+        if self.current.is_none() {
+            wait_until(&mut self.child, deadline);
+        }
+        self.failure()
+    }
+
     /// The 1-based primary record the merge stopped at, if it did not consume the stream.
     pub fn stopped_at(&self) -> Option<u64> {
         self.current
@@ -541,6 +550,13 @@ fn kill_and_reap(child: &mut std::process::Child, relay: &Relay) -> bool {
     }
     let _ = child.wait();
     alive
+}
+
+/// Wait for `child` to exit, but no later than `deadline`.
+fn wait_until(child: &mut Child, deadline: Instant) {
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The error for a child that has already exited unsuccessfully, if it has.
@@ -906,6 +922,14 @@ impl PairedAlignerStream {
     pub fn exit_failure(&mut self) -> Option<AlignerError> {
         if self.current.is_none() {
             let _ = self.child.wait();
+        }
+        self.failure()
+    }
+
+    /// [`exit_failure`](Self::exit_failure), waiting no later than `deadline`.
+    pub fn exit_failure_by(&mut self, deadline: Instant) -> Option<AlignerError> {
+        if self.current.is_none() {
+            wait_until(&mut self.child, deadline);
         }
         self.failure()
     }
@@ -1607,6 +1631,33 @@ mod tests {
         s.advance().unwrap();
         assert!(s.current().is_none()); // EOF
         s.finish().unwrap();
+    }
+
+    /// A child that closes its output and stays alive is waited for only until the
+    /// deadline; one that exits in time reports its failure.
+    #[cfg(unix)]
+    #[test]
+    fn exit_failure_by_stops_waiting_at_the_deadline() {
+        let (_d, mut lingers) = spawn_fake("exec >&-; sleep 30");
+        assert!(lingers.current().is_none());
+        let t = Instant::now();
+        assert!(
+            lingers
+                .exit_failure_by(Instant::now() + Duration::from_millis(300))
+                .is_none()
+        );
+        assert!(t.elapsed() < Duration::from_secs(5));
+
+        let (_d, mut fails) = spawn_fake("exec >&-; sleep 0.2; exit 3");
+        let t = Instant::now();
+        let err = fails
+            .exit_failure_by(Instant::now() + Duration::from_secs(10))
+            .expect("the child exits within the deadline");
+        assert!(err.to_string().contains("exited unsuccessfully"), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "returns once the child exits"
+        );
     }
 
     /// Dropping an unfinished stream must also kill what the wrapper started:

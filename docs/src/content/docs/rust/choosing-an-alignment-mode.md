@@ -24,19 +24,19 @@ Pick your library row, then your priority:
 | Library | ⚡ Fastest / least CPU | 🔒 Byte-identical to Perl | 💽 Memory- or disk-constrained |
 |---|---|---|---|
 | **Directional** | `--combined_index` (one pass, tune `-p`) | standard, 2 instances | combined is already light (+~1.3 GB, no spill) |
-| **Non-directional** | `--combined_index_sequential` — fastest **and** leanest RAM | standard, 4 instances | **low RAM + have disk** → sequential · **low disk** → `--combined_index_single_pass`† or `--combined_index` (parallel) |
+| **Non-directional** | `--combined_index_sequential` — fastest **and** leanest RAM | standard, 4 instances | **low RAM + have disk** → sequential · **low disk** → `--combined_index_single_pass`† or `--combined_index_parallel` |
 | **PBAT** | `--combined_index` (one pass, tune `-p`) | standard, 2 instances | combined is already light |
 
 † `--combined_index_single_pass` is *not* decision-equivalent — see [Correctness](#correctness--concordance).
 
-:::note[The converted reads no longer touch the disk on most modes]
-Every Bismark run converts your reads in silico before aligning them. On the **standard** per-strand
-modes (Bowtie 2 and minimap2) and on `--combined_index` for directional and PBAT libraries, those
-converted reads are streamed straight into the aligner and are never written to `--temp_dir` — so the
-scratch they used to need (roughly the uncompressed size of your input, per converted set) is gone. The
-**non-directional `--combined_index` models write them as files**, which is worth weighing against the
-spill figures below if scratch is your binding constraint. Pass `--no_stream_converted` to get files
-back everywhere; it is described under [Alignment options](/Bismark/options/alignment/).
+:::note[The converted reads do not touch the disk with Bowtie 2 or minimap2]
+Bismark converts your reads in silico before aligning them (`--illumina_5base` aligns them
+unconverted). On the **standard** per-strand modes (Bowtie 2 and minimap2) and in **every Bowtie 2
+`--combined_index` model**, those converted reads are streamed straight into the aligner and are never
+written to `--temp_dir`, so they need no scratch space; as files they take roughly the uncompressed size
+of your input per converted set. The only scratch a Bowtie 2 combined-index run writes is the sequential
+model's small spill (see below). HISAT2 reads them as files. Pass `--no_stream_converted` to get files
+everywhere; it is described under [Alignment options](/Bismark/options/alignment/).
 :::
 
 ## Directional and PBAT
@@ -57,13 +57,14 @@ three ways. They differ sharply on memory and disk:
 
 ![Non-directional alignment modes: wall time and peak memory for standard, combined parallel, single-pass and sequential, full-scale paired-end at a 16-core budget](../../../assets/combined_modes_nondir.png)
 
-- **`--combined_index_sequential` — recommended.** Runs the two passes one at a time, so it is the
-  **fastest** *and* uses the **least RAM** (~11 GB), and it is **byte-identical to the parallel combined
-  run**. Its one cost is a small BGZF-compressed scratch spill (see the note below).
+- **`--combined_index_sequential` (the non-directional default) — recommended.** Runs the two passes
+  one at a time, so it is the **fastest** *and* uses the **least RAM** (~11 GB), and it is
+  **byte-identical to the parallel combined run**. Its one cost is a small BGZF-compressed scratch
+  spill (see the note below).
 - **`--combined_index_single_pass`** — just as fast and light, with **no disk spill**, but **not
   decision-equivalent** (a read-name tag perturbs Bowtie 2's RNG, so ~1 read in 10,000 is placed
   differently but equally validly). Use it when disk is tight and that tiny non-equivalence is acceptable.
-- **`--combined_index` (parallel — the current default)** — no disk spill, but keeps two combined indexes
+- **`--combined_index_parallel`** — no disk spill, but keeps two combined indexes
   resident (~19 GB) and is the slowest combined mode. Use it when you have neither spare disk nor a reason
   to prefer the others.
 - **standard (4 instances)** — the only **byte-identical-to-Perl** non-directional option.
@@ -83,8 +84,9 @@ The combined index is **opt-in and never silent**; it trades exact reproduction 
 
 - **Byte-identical to Perl `v0.25.1`** (apart from the version string) → only the **standard** per-strand modes.
 - **Concordance-gated** (benign ~0.01–0.04 % churn versus the faithful result, almost all
-  unique↔ambiguous flips at cross-sub-genome ties) → `--combined_index` (parallel) **and**
-  `--combined_index_sequential`, which are byte-identical *to each other*.
+  unique↔ambiguous flips at cross-sub-genome ties) → `--combined_index` for directional and PBAT
+  libraries; for non-directional ones `--combined_index_sequential` (the default) and
+  `--combined_index_parallel`, which are byte-identical *to each other*.
 - **Not decision-equivalent** (the above, plus a tiny RNG-perturbed reassignment) →
   `--combined_index_single_pass`.
 

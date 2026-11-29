@@ -465,12 +465,9 @@ pub struct StreamConverted {
 /// files. The in-process rammap backend (`rammap_in_memory`) needs neither file nor
 /// pipe: the converter hands it the reads directly. The subprocess rammap backend
 /// keeps files, since FIFO support in the external binary is unverified.
-/// `combined_reads_files` marks a combined-index model that reads its converted
-/// reads from files (the non-directional ones).
 pub fn resolve_stream_converted(
     no_stream_converted: bool,
     aligner: Aligner,
-    combined_reads_files: bool,
     five_base: bool,
     rammap_in_memory: bool,
 ) -> StreamConverted {
@@ -510,9 +507,6 @@ pub fn resolve_stream_converted(
             );
         }
         Aligner::BwaMem3 => return no("bwa-mem3 is a 5-Base engine; there are no converted reads"),
-    }
-    if combined_reads_files {
-        return no("the non-directional combined-index models read the converted reads as files");
     }
     StreamConverted {
         enabled: true,
@@ -1320,11 +1314,6 @@ pub fn resolve(cli: &Cli, command_line: String) -> Result<RunConfig> {
         stream_converted: resolve_stream_converted(
             cli.no_stream_converted,
             aligner,
-            (cli.combined_index
-                || cli.combined_index_sequential
-                || cli.combined_index_single_pass
-                || cli.combined_index_parallel)
-                && library == LibraryType::NonDirectional,
             cli.illumina_5base,
             // Same predicate as the routing in `process_se_chunk`, so the two
             // cannot disagree.
