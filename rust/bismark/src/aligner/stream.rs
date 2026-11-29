@@ -2231,7 +2231,8 @@ mod tests {
     /// The cap falls on a character boundary, so a non-ASCII name cannot panic.
     #[test]
     fn fifo_names_cap_on_a_char_boundary() {
-        let long = format!("{}.fastq", "é".repeat(200));
+        // The leading "a" puts byte 64 inside a two-byte "é".
+        let long = format!("a{}.fastq", "é".repeat(200));
         let name = fifo_name(&long, 0, 0);
         assert!(name.ends_with(".fastq"), "{name}");
         assert!(name.len() < 200, "got {} bytes", name.len());
@@ -2251,9 +2252,12 @@ mod tests {
             spill_name("r_1.fq_C_to_T.fastq"),
             "one name per call"
         );
-        let long = spill_name(&"é".repeat(200));
+        let long = spill_name(&format!("a{}", "é".repeat(200)));
         assert!(long.ends_with(".ct_pass.sam.gz"), "{long}");
-        assert!(long.len() < 200, "got {} bytes", long.len());
+        assert_eq!(
+            long.split('.').next().unwrap().chars().count(),
+            NAME_STEM_CAP
+        );
     }
 
     /// A paired tagged source names tagged pairs.

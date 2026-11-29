@@ -57,9 +57,10 @@ three ways. They differ sharply on memory and disk:
 
 ![Non-directional alignment modes: wall time and peak memory for standard, combined parallel, single-pass and sequential, full-scale paired-end at a 16-core budget](../../../assets/combined_modes_nondir.png)
 
-- **`--combined_index_sequential` (the default with `--combined_index`) — recommended.** Runs the two passes one at a time, so it is the
-  **fastest** *and* uses the **least RAM** (~11 GB), and it is **byte-identical to the parallel combined
-  run**. Its one cost is a small BGZF-compressed scratch spill (see the note below).
+- **`--combined_index_sequential` (the non-directional default) — recommended.** Runs the two passes
+  one at a time, so it is the **fastest** *and* uses the **least RAM** (~11 GB), and it is
+  **byte-identical to the parallel combined run**. Its one cost is a small BGZF-compressed scratch
+  spill (see the note below).
 - **`--combined_index_single_pass`** — just as fast and light, with **no disk spill**, but **not
   decision-equivalent** (a read-name tag perturbs Bowtie 2's RNG, so ~1 read in 10,000 is placed
   differently but equally validly). Use it when disk is tight and that tiny non-equivalence is acceptable.
@@ -83,8 +84,9 @@ The combined index is **opt-in and never silent**; it trades exact reproduction 
 
 - **Byte-identical to Perl `v0.25.1`** (apart from the version string) → only the **standard** per-strand modes.
 - **Concordance-gated** (benign ~0.01–0.04 % churn versus the faithful result, almost all
-  unique↔ambiguous flips at cross-sub-genome ties) → `--combined_index_parallel` **and**
-  `--combined_index_sequential` (the default), which are byte-identical *to each other*.
+  unique↔ambiguous flips at cross-sub-genome ties) → `--combined_index` for directional and PBAT
+  libraries; for non-directional ones `--combined_index_sequential` (the default) and
+  `--combined_index_parallel`, which are byte-identical *to each other*.
 - **Not decision-equivalent** (the above, plus a tiny RNG-perturbed reassignment) →
   `--combined_index_single_pass`.
 

@@ -175,9 +175,8 @@ fn inner(mode: &str, n: usize) -> (String, String) {
     (se_inner(mode, n), pe_inner(mode, n))
 }
 
-/// A wrapper-like fake `bowtie2`: it runs `ct_mode` on C→T (and tagged) input and
-/// `ga_mode` on G→A input. It logs `wrapper <pid>` (and `alive <pid>` for any earlier
-/// wrapper not yet reaped), `start <pass> <index> <inner pid>` and `end <pass> <rc>`.
+/// A wrapper-like fake `bowtie2` running `ct_mode` on C→T or tagged input, `ga_mode` on G→A;
+/// logs `wrapper`, `alive` (an earlier wrapper unreaped), `start <pass> <index> <pid>`, `end`.
 fn make_fake_bowtie2(dir: &Path, ct_mode: &str, ga_mode: &str, n: usize, log: &Path) {
     let (ct_se, ct_pe) = inner(ct_mode, n);
     let (ga_se, ga_pe) = inner(ga_mode, n);

@@ -943,8 +943,8 @@ pub(crate) fn convert_pe_tagged_interleaved_lockstep(
 
         // Emit the `__CT` pair then the `__GA` pair (base-id contiguous). Per tag: mate 1
         // → `-1` file, mate 2 → `-2` file. The tag goes BEFORE the mate suffix
-        // (`<base>__CT/1/1`). `convert_one` uppercases then
-        // substitutes, preserving the seq's own \n; plus/qual are written verbatim (FastQ).
+        // (`<base>__CT/1/1`). `convert_one` uppercases then substitutes, preserving the
+        // seq's own \n; plus/qual are written verbatim (FastQ).
         //   __CT pass: mate1 C→T, mate2 G→A (→ OT/OB).
         //   __GA pass: mate1 G→A, mate2 C→T (→ CTOT/CTOB).
         for (tag, kind1, kind2) in [
@@ -1963,7 +1963,7 @@ mod tests {
 
     #[test]
     fn pe_tagged_tag_goes_before_the_mate_suffix() {
-        // The LOAD-BEARING placement (reviews A-I1/B-I1): the emitted qname is
+        // The emitted qname is
         // `<base>__CT/1/1`, NOT `<base>/1/1__CT` — so Bowtie 2's `/1` strip leaves
         // `<base>__CT/1`, which SamPair::from_lines pairs and strip_conv_tag splits.
         let r1 = b"@base\nACGT\n+\nIIII\n";

@@ -1638,7 +1638,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exit_failure_by_stops_waiting_at_the_deadline() {
-        use std::time::{Duration, Instant};
         let (_d, mut lingers) = spawn_fake("exec >&-; sleep 30");
         assert!(lingers.current().is_none());
         let t = Instant::now();
@@ -1650,10 +1649,15 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5));
 
         let (_d, mut fails) = spawn_fake("exec >&-; sleep 0.2; exit 3");
+        let t = Instant::now();
         let err = fails
             .exit_failure_by(Instant::now() + Duration::from_secs(10))
             .expect("the child exits within the deadline");
         assert!(err.to_string().contains("exited unsuccessfully"), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "returns once the child exits"
+        );
     }
 
     /// Dropping an unfinished stream must also kill what the wrapper started:
