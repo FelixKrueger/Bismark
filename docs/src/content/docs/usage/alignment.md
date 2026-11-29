@@ -122,15 +122,15 @@ We didn't have the time yet to set more appropriate or stringent default values 
 
 The [Bismark Rust suite](/Bismark/installation/) adds an opt-in **combined-index** alignment mode to `bismark`. Instead of running 2 (directional) or 4 (non-directional) separate per-strand aligner instances, it aligns against a **single combined C→T + G→A index** in one both-strands pass per read-conversion.
 
-It is **opt-in, never-silent, and concordance-gated — NOT byte-identical** to the faithful per-strand default (a small, benign churn vs the per-strand oracle: directional ~0.013%, non-directional ~0.022–0.044%, pbat ~0.044%, almost all unique↔ambiguous flips). The faithful default path is unchanged; combined mode is used only when you ask for it. minimap2 and `--multicore` are not supported in combined mode (they fail loudly).
+It is **opt-in, never-silent, and concordance-gated — NOT byte-identical** to the faithful per-strand default (with Bowtie 2 on directional and PBAT data it raises mapping efficiency by about 0.9 percentage points; see [Benchmarks](/Bismark/rust/benchmarks/#combined-index-modes)). The faithful default path is unchanged; combined mode is used only when you ask for it. minimap2 and `--multicore` are not supported in combined mode (they fail loudly).
 
 ### Is combined mode advisable?
 
 Combined mode trades byte-identity for speed (and, for non-directional libraries, memory):
 
 - **Non-directional — yes, a clear win, and now the default.** Non-directional combined runs the sequential low-memory model by default — about a third less memory than the faithful default (~11 vs 16 GB), and faster on large/bandwidth-bound genomes. (On a small index with many cores the concurrent `--combined_index_parallel` model can be faster; the memory win holds regardless.)
-- **Directional / pbat — a speed-only win.** Roughly 1.3× faster, but a single combined index is slightly *larger* than the two per-strand indices it replaces, so it is not a memory saving.
-- **If you need byte-identical output to Perl** (reproducing published results, or a strict validated pipeline) — stay on the faithful per-strand default. Combined mode is never byte-identical (benign churn ~0.1%, almost entirely unique↔ambiguous flips; actual mis-placement ~0.005%).
+- **Directional / pbat — a speed-only win.** About 1.3–1.4× faster, but a single combined index is slightly *larger* than the two per-strand indices it replaces, so it is not a memory saving.
+- **If you need byte-identical output to Perl** (reproducing published results, or a strict validated pipeline) — stay on the faithful per-strand default. Combined mode is never byte-identical (with Bowtie 2 on directional and PBAT data it raises mapping efficiency by about 0.9 percentage points, and in one sample 0.16% of read pairs stayed unique but moved, mostly in repeats; see [Benchmarks](/Bismark/rust/benchmarks/#combined-index-modes)).
 
 See [Which mode to choose](#which-mode-to-choose) below for the per-mode wall-clock and memory numbers.
 
@@ -160,15 +160,15 @@ bismark --combined_index --non_directional --genome /path/to/genome/ -p 16 reads
 
 ### Which mode to choose
 
-Figures are a real 10M-read WGBS GRCh38 run (single-end, 16-core budget); the full graphs and method are on the [benchmarks page](/Bismark/rust/benchmarks/#combined-index-modes).
+Figures are a real 10M-read WGBS GRCh38 run (single-end, 16-core budget, measured in June–July 2026 before 3.2.0); the full graphs and method are on the [benchmarks page](/Bismark/rust/benchmarks/#combined-index-modes).
 
 **Non-directional** — this is where the memory choice matters:
 
 | Mode | Wall | Peak RAM | Byte-identical? |
 |---|---|---|---|
 | Faithful 4-instance (default) | 477 s | 16 GB | — (it is the oracle) |
-| **`--combined_index` non-dir default** (sequential) | 400 s | **11 GB** | no vs Perl (benign churn); **BAM == concurrent model (a)** |
-| `--combined_index_parallel` (concurrent) | 434 s | 19 GB | no vs Perl (benign churn); BAM == sequential |
+| **`--combined_index` non-dir default** (sequential) | 400 s | **11 GB** | no vs Perl (concordance-gated); **BAM == concurrent model (a)** |
+| `--combined_index_parallel` (concurrent) | 434 s | 19 GB | no vs Perl (concordance-gated); BAM == sequential |
 | `--combined_index_single_pass` | **377 s** | 11 GB | no (read-name-tag RNG) |
 
 **The non-directional combined default is now the sequential model** — the only mode that is both **lower memory (~11 GB vs 16 GB, about a third less)** and **faster** than the faithful default on this run, while its **BAM stays byte-identical to the concurrent model (a)**. Pass `--combined_index_parallel` to force the concurrent model (~2× RAM; can win on a small index with many cores), or `--combined_index_single_pass` for the fastest wall time if you can accept a non-byte-identical (still ground-truth-validated) result. (The `*_report.txt` line and stderr banner name whichever model ran.)

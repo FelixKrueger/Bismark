@@ -42,7 +42,7 @@ everywhere; it is described under [Alignment options](/Bismark/options/alignment
 ## Directional and PBAT
 
 For directional and PBAT libraries the combined index is a clean win: one both-strands pass replaces the
-two per-strand instances, so it is faster at every core budget and uses about 22–28 % less CPU, for a
+two per-strand instances, so it is faster at every core budget and uses about 28 % less CPU, for a
 *fixed* ~1.3 GB memory premium that does not grow with read count.
 
 ![Directional alignment: combined versus standard, wall time and peak memory at full-scale paired-end, 8-core budget](../../../assets/combined_modes_dir.png)
@@ -63,7 +63,7 @@ three ways. They differ sharply on memory and disk:
   spill (see the note below).
 - **`--combined_index_single_pass`** — just as fast and light, with **no disk spill**, but **not
   decision-equivalent** (a read-name tag perturbs Bowtie 2's RNG, so ~1 read in 10,000 is placed
-  differently but equally validly). Use it when disk is tight and that tiny non-equivalence is acceptable.
+  differently). Use it when disk is tight and that tiny non-equivalence is acceptable.
 - **`--combined_index_parallel`** — no disk spill, but keeps two combined indexes
   resident (~19 GB) and is the slowest combined mode. Use it when you have neither spare disk nor a reason
   to prefer the others.
@@ -83,8 +83,9 @@ alternatives.
 The combined index is **opt-in and never silent**; it trades exact reproduction for speed:
 
 - **Byte-identical to Perl `v0.25.1`** (apart from the version string) → only the **standard** per-strand modes.
-- **Concordance-gated** (benign ~0.01–0.04 % churn versus the faithful result, almost all
-  unique↔ambiguous flips at cross-sub-genome ties) → `--combined_index` for directional and PBAT
+- **Concordance-gated** (with Bowtie 2 on directional and PBAT data it raises mapping efficiency by
+  about 0.9 percentage points; see [Benchmarks](/Bismark/rust/benchmarks/#combined-index-modes)) →
+  `--combined_index` for directional and PBAT
   libraries; for non-directional ones `--combined_index_sequential` (the default) and
   `--combined_index_parallel`, which are byte-identical *to each other*.
 - **Not decision-equivalent** (the above, plus a tiny RNG-perturbed reassignment) →
