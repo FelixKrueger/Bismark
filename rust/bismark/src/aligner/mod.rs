@@ -4743,6 +4743,9 @@ struct InstanceSpec<'a> {
     index: &'a Path,
 }
 
+/// How long a merge error waits for an aligner whose output has ended to exit.
+const MERGE_ERROR_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Stream `sources` to the instances `run` drives: start the conversion, announce
 /// each source, and check what every instance returned against what it was sent.
 fn with_streamed_conversion<T>(
@@ -4820,7 +4823,7 @@ where
         Err(e) => {
             return Err(streams
                 .iter_mut()
-                .find_map(|s| s.exit_failure())
+                .find_map(|s| s.exit_failure_within(MERGE_ERROR_WAIT))
                 .map_or(e, |f| {
                     stream::with_wrapper_hint(f, streamed.gzipped(), false)
                 }));
@@ -4866,7 +4869,7 @@ where
         Err(e) => {
             return Err(streams
                 .iter_mut()
-                .find_map(|s| s.exit_failure())
+                .find_map(|s| s.exit_failure_within(MERGE_ERROR_WAIT))
                 .map_or(e, |f| {
                     stream::with_wrapper_hint(f, streamed.gzipped(), true)
                 }));
@@ -5902,7 +5905,7 @@ fn process_se_chunk_combined_nondir_tagged(
         &converted.path,
     )?;
     drive_merge_combined_nondir_tagged(input, &mut stream, config, genome, refid, sinks, counters)
-        .map_err(|e| stream.exit_failure().unwrap_or(e))?;
+        .map_err(|e| stream.exit_failure_within(MERGE_ERROR_WAIT).unwrap_or(e))?;
     check_merged(
         [(stream.exit_failure(), stream.stopped_at())],
         &read_file,
@@ -7332,28 +7335,29 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Where a streamed sequential run spills pass 1: named after the C→T file it stands
-/// in for, plus the pid and a per-process id, so concurrent runs cannot collide.
-fn streamed_spill_path(
+/// A streamed sequential run's pass-1 spill ([`stream::spill_name`]), created empty
+/// so a bad `--temp_dir` or name fails before pass 1 loads the index.
+fn streamed_spill(
     config: &RunConfig,
     input: &Path,
     opts: &convert::ConvertOptions,
-) -> Result<PathBuf> {
+) -> Result<RemoveOnDrop> {
     let fasta = matches!(config.format, ReadFormat::FastA);
     let mut plain = opts.clone();
     plain.gzip = false;
-    Ok(PathBuf::from(format!(
-        "{}{}.{}.{}.ct_pass.sam.gz",
+    let converted = convert::converted_name(
+        input,
+        &plain,
+        convert::file_base_for(convert::ConvKind::Ct),
+        fasta,
+    )?;
+    let path = PathBuf::from(format!(
+        "{}{}",
         convert::temp_dir_prefix(&config.output.temp_dir)?,
-        convert::converted_name(
-            input,
-            &plain,
-            convert::file_base_for(convert::ConvKind::Ct),
-            fasta
-        )?,
-        std::process::id(),
-        stream::next_fifo_set(),
-    )))
+        stream::spill_name(&converted)
+    ));
+    File::create(&path)?;
+    Ok(RemoveOnDrop(path))
 }
 
 /// [`process_se_chunk_combined_nondir`], with both converted streams sent through FIFOs.
@@ -7407,7 +7411,7 @@ fn process_se_chunk_combined_nondir_sequential_streamed(
         options: &combined_opts,
         index: combined_basename(config)?,
     }];
-    let spill = RemoveOnDrop(streamed_spill_path(config, input, opts)?);
+    let spill = streamed_spill(config, input, opts)?;
     // Pass 1's child is reaped and its conversion joined before pass 2 is spawned.
     let pass1 = [stream::ConvSource::plain(input, Ct, b"")];
     let spilled = with_streamed_conversion(config, opts, &pass1, &[0], false, |streamed| {
@@ -7453,13 +7457,11 @@ fn process_se_chunk_combined_nondir_tagged_streamed(
     sinks: &mut Sinks,
     counters: &mut Counters,
 ) -> Result<Vec<convert::ConvertedReads>> {
-    let sources = [stream::ConvSource {
-        input: input.to_path_buf(),
-        shape: stream::ConvShape::Tagged {
-            ct_half: convert::ConvKind::Ct,
-        },
-        id_suffix: b"",
-    }];
+    let sources = [stream::ConvSource::tagged(
+        input,
+        convert::ConvKind::Ct,
+        b"",
+    )];
     let combined_opts = combined_aligner_options(config);
     let specs = [InstanceSpec {
         options: &combined_opts,
@@ -7549,7 +7551,7 @@ fn process_pe_chunk_combined_nondir_sequential_streamed(
         options: &combined_opts,
         index: combined_basename(config)?,
     }];
-    let spill = RemoveOnDrop(streamed_spill_path(config, read_1, opts)?);
+    let spill = streamed_spill(config, read_1, opts)?;
     // Pass 1's child is reaped and its conversion joined before pass 2 is spawned.
     let pass1 = [
         stream::ConvSource::plain(read_1, Ct, s1),
@@ -7605,14 +7607,10 @@ fn process_pe_chunk_combined_nondir_tagged_streamed(
     counters: &mut Counters,
 ) -> Result<Vec<convert::ConvertedReads>> {
     use convert::ConvKind::{Ct, Ga};
-    let tagged = |input: &Path, ct_half, read_number| -> Result<stream::ConvSource> {
-        Ok(stream::ConvSource {
-            input: input.to_path_buf(),
-            shape: stream::ConvShape::Tagged { ct_half },
-            id_suffix: convert::pe_id_suffix(read_number)?,
-        })
-    };
-    let sources = [tagged(read_1, Ct, 1)?, tagged(read_2, Ga, 2)?];
+    let sources = [
+        stream::ConvSource::tagged(read_1, Ct, convert::pe_id_suffix(1)?),
+        stream::ConvSource::tagged(read_2, Ga, convert::pe_id_suffix(2)?),
+    ];
     let combined_opts = combined_aligner_options(config);
     let specs = [InstanceSpec {
         options: &combined_opts,
@@ -8800,7 +8798,7 @@ fn process_pe_chunk_combined_nondir_tagged(
         sinks,
         counters,
     )
-    .map_err(|e| stream.exit_failure().unwrap_or(e))?;
+    .map_err(|e| stream.exit_failure_within(MERGE_ERROR_WAIT).unwrap_or(e))?;
     check_merged(
         [(stream.exit_failure(), stream.stopped_at())],
         &format!("{} and {}", read_1.display(), read_2.display()),

@@ -7,7 +7,7 @@
 
 - **`--combined_index` streams the converted reads to Bowtie 2 through named pipes in every alignment model, so it writes no converted-read temp files ([#NNNN](https://github.com/FelixKrueger/Bismark/pull/NNNN), [#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
 - **`--combined_index_single_pass` with paired-end mates of unequal length now stops with an error instead of aligning only as many pairs as the shorter file holds ([#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
-- **A Bowtie 2 killed by a signal during a `--combined_index_single_pass` run now exits 128 + N, as in every other mode ([#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
+- **`bismark align --combined_index_single_pass` now exits 128 + N when Bowtie 2 is killed by signal N, as in every other mode ([#PPPP](https://github.com/FelixKrueger/Bismark/pull/PPPP)).**
 
 ### Rust library
 

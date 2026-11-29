@@ -72,6 +72,10 @@ fn se_inner(mode: &str, n: usize) -> String {
         "ok" => {
             format!(r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); print id {un}; fflush() }}' "$u""#)
         }
+        // Every read, then one record no read has.
+        "extra" => format!(
+            r#"awk 'NR%4==1 {{ id=$1; sub(/^@/,"",id); print id {un} }} END {{ print "zz_extra" {un} }}' "$u""#
+        ),
         "misnamed" => format!(r#"awk 'NR%4==1 {{ print "nosuchread" NR {un} }}' "$u""#),
         "partial" => format!(
             r#"awk 'NR%4==1 {{ c++; if (c <= {half}) {{ id=$1; sub(/^@/,"",id); print id {un} }} }}' "$u""#,
@@ -117,6 +121,9 @@ fn pe_inner(mode: &str, n: usize) -> String {
     match mode {
         "ok" => format!(
             r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; for (i = 0; i < 4; i++) if ((getline l < m2) <= 0) {{ print "fake: -2 is short" > "/dev/stderr"; bad = 1; exit 3 }}; {pair}; fflush() }} END {{ if (!bad && (getline l < m2) > 0) {{ print "fake: -2 is long" > "/dev/stderr"; exit 3 }} }}' "$m1""#
+        ),
+        "extra" => format!(
+            r#"awk -v m2="$m2" 'NR%4==1 {{ {id}; {pair} }} END {{ while ((getline l < m2) > 0) {{}}; id = "zz_extra"; {pair} }}' "$m1""#
         ),
         "misnamed" => format!(r#"awk 'NR%4==1 {{ id = "nosuchread" NR; {pair} }}' "$m1""#),
         "partial" => format!(
@@ -185,6 +192,10 @@ for a in "$@"; do
   prev="$a"
 done
 case "$u$m1" in *_G_to_A*) pass=ga;; *) pass=ct;; esac
+for p in $(awk '$1 == "wrapper" {{ print $2 }}' "{log}" 2>/dev/null); do
+  kill -0 "$p" 2>/dev/null && echo "alive $p" >> "{log}"
+done
+echo "wrapper $$" >> "{log}"
 printf '@HD\tVN:1.0\n'
 if [ -n "$u" ] && [ "$pass" = ga ]; then
   {ga_se} &
@@ -823,18 +834,41 @@ fn a_parallel_instance_that_never_opens_its_input_does_not_stall() {
     });
 }
 
-/// One instance (or the first sequential pass) returns half its reads and exits 0.
+/// One instance (or one sequential pass) returns half its reads and exits 0.
 #[test]
 fn one_short_pass_fails_when_streamed() {
     for (layout, model) in layouts(&[PARALLEL, SEQUENTIAL]) {
-        let o = Run::split("partial", "ok", layout, model).go();
-        o.assert_failure(1);
-        assert!(
-            o.stderr
-                .contains(&format!("returned 25 of 50 {}", unit(layout))),
-            "{}",
-            o.ctx()
-        );
+        for (ct, ga) in [("partial", "ok"), ("ok", "partial")] {
+            let o = Run::split(ct, ga, layout, model).go();
+            o.assert_failure(1);
+            assert!(
+                o.stderr
+                    .contains(&format!("returned 25 of 50 {}", unit(layout))),
+                "{ct}/{ga}\n{}",
+                o.ctx()
+            );
+        }
+    }
+}
+
+/// A record left over after the last read fails the run; for the sequential model it
+/// is left in the replayed pass-1 spill.
+#[test]
+fn a_leftover_record_fails_in_both_modes() {
+    for (model, ga) in [
+        (DIRECTIONAL, "extra"),
+        (PBAT, "extra"),
+        (PARALLEL, "ok"),
+        (SEQUENTIAL, "ok"),
+    ] {
+        each_cell(&[model], |layout, extra| {
+            let o = Run::split("extra", ga, layout, extra).go();
+            o.assert_failure(1);
+            assert!(o.stderr.contains("stop matching"), "{}", o.ctx());
+            if streamed(extra) {
+                assert!(o.stderr.contains("--no_stream_converted"), "{}", o.ctx());
+            }
+        });
     }
 }
 
@@ -851,6 +885,12 @@ fn the_second_sequential_pass_starts_after_the_first_exits() {
         assert!(
             end_ct.is_some() && start_ga.is_some() && end_ct < start_ga,
             "{}",
+            o.ctx()
+        );
+        // The fake logs `alive <pid>` if an earlier wrapper is still unreaped.
+        assert!(
+            !o.events().iter().any(|&(e, _)| e == "alive"),
+            "pass 1 was not reaped before pass 2 started\n{}",
             o.ctx()
         );
     });

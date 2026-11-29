@@ -128,14 +128,28 @@ pub fn fifo_name(converted_name: &str, slot: usize, set: u64) -> String {
         Some((stem, ext)) => (stem, Some(ext)),
         None => (converted_name, None),
     };
-    // Truncate on a char boundary, so a non-ASCII sample name cannot panic here.
-    let capped = match stem.char_indices().nth(NAME_STEM_CAP) {
-        Some((byte_idx, _)) => &stem[..byte_idx],
-        None => stem,
-    };
+    let capped = cap_stem(stem);
     match ext {
         Some(ext) => format!("{capped}.s{slot}.{pid}.{set}.fifo.{ext}"),
         None => format!("{capped}.s{slot}.{pid}.{set}.fifo"),
+    }
+}
+
+/// The file name of a streamed sequential run's pass-1 spill, capped as [`fifo_name`].
+pub(crate) fn spill_name(converted_name: &str) -> String {
+    let set = next_fifo_set();
+    format!(
+        "{}.{}.{set}.ct_pass.sam.gz",
+        cap_stem(converted_name),
+        std::process::id()
+    )
+}
+
+/// The first [`NAME_STEM_CAP`] characters of `stem`, cut on a char boundary.
+fn cap_stem(stem: &str) -> &str {
+    match stem.char_indices().nth(NAME_STEM_CAP) {
+        Some((byte_idx, _)) => &stem[..byte_idx],
+        None => stem,
     }
 }
 
@@ -270,6 +284,15 @@ impl ConvSource {
         ConvSource {
             input: input.to_path_buf(),
             shape: ConvShape::Plain(kind),
+            id_suffix,
+        }
+    }
+
+    /// A single-pass tagged source whose `__CT` half is converted with `ct_half`.
+    pub(crate) fn tagged(input: &Path, ct_half: ConvKind, id_suffix: &'static [u8]) -> Self {
+        ConvSource {
+            input: input.to_path_buf(),
+            shape: ConvShape::Tagged { ct_half },
             id_suffix,
         }
     }
@@ -408,6 +431,8 @@ pub(crate) struct StreamedConversion {
     demands: Vec<usize>,
     /// Per source: the input file it converts.
     inputs: Vec<PathBuf>,
+    /// Per source: whether it writes tagged records (two per input record).
+    tagged: Vec<bool>,
     /// How long [`finish_checked`](Self::finish_checked) waits for the writers.
     teardown_limit: Duration,
     /// Declared last so the pipes are unlinked *after* the thread handles are
@@ -495,6 +520,10 @@ impl StreamedConversion {
             released: demands.iter().map(|_| AtomicBool::new(false)).collect(),
             demands: demands.to_vec(),
             inputs: sources.iter().map(|s| s.input.clone()).collect(),
+            tagged: sources
+                .iter()
+                .map(|s| matches!(s.shape, ConvShape::Tagged { .. }))
+                .collect(),
             teardown_limit: TEARDOWN_LIMIT,
             _fifos: fifos,
         })
@@ -621,9 +650,14 @@ impl StreamedConversion {
         }
         let per_source = fold_by_source(&self.demands, &self.inputs, &self.paths, &counts)?;
         let input = |c: usize| self.inputs[self.demands[c]].display();
-        let unit = if paired { "pair" } else { "read" };
         for &(consumer, e) in returned {
             let sent = counts[consumer].sent;
+            let unit = match (self.tagged[self.demands[consumer]], paired) {
+                (false, false) => "read",
+                (false, true) => "pair",
+                (true, false) => "tagged read",
+                (true, true) => "tagged pair",
+            };
             // A paired-end instance reads consumers 2i (`-1`) and 2i+1 (`-2`).
             let path = if paired {
                 format!("{} and {}", input(consumer & !1), input(consumer | 1))
@@ -1048,8 +1082,7 @@ fn serve_late_readers(path: &Path, closing: &AtomicBool) {
 /// Run one conversion pass, fanning it out to every consumer of that source.
 ///
 /// Uses [`convert::convert_fastq_into`], [`convert::convert_fasta_into`] or
-/// [`convert::convert_tagged_into`], the
-/// same loops the file path runs.
+/// [`convert::convert_tagged_into`], the same loops the file path runs.
 #[allow(clippy::too_many_arguments)]
 fn converter_thread(
     input: PathBuf,
@@ -1802,6 +1835,29 @@ mod tests {
         );
         assert!(err.contains("dos2unix"), "{err}");
         assert_eq!(run(2, 0).unwrap(), vec![3]);
+    }
+
+    /// A tagged source counts tagged records and says so.
+    #[test]
+    fn finish_checked_names_tagged_records() {
+        let tmp = TempDir::new().unwrap();
+        let input = tmp.path().join("two.fastq");
+        std::fs::write(&input, b"@r1\nACGT\n+\nIIII\n@r2\nACGT\n+\nIIII\n").unwrap();
+        let sources = vec![ConvSource::tagged(&input, ConvKind::Ct, b"")];
+        let streamed =
+            StreamedConversion::start(tmp.path(), false, &opts(), &sources, &[0]).unwrap();
+        let p = streamed.path(0).to_path_buf();
+        let emitted = Emitted {
+            records: 3,
+            unconsumed: 0,
+        };
+        let err = within(60, move || {
+            std::fs::read(p).unwrap();
+            streamed.finish_checked(&[(0, emitted)], false)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("returned 3 of 4 tagged reads"), "{err}");
     }
 
     /// A pipe held open by something that never reads it fails the teardown once

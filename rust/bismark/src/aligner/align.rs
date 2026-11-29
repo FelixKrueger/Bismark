@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::aligner::child_signal::{self, Relay};
 
@@ -492,6 +493,14 @@ impl AlignerStream {
         self.failure()
     }
 
+    /// [`exit_failure`](Self::exit_failure), waiting at most `limit`.
+    pub fn exit_failure_within(&mut self, limit: Duration) -> Option<AlignerError> {
+        if self.current.is_none() {
+            wait_bounded(&mut self.child, limit);
+        }
+        self.failure()
+    }
+
     /// The 1-based primary record the merge stopped at, if it did not consume the stream.
     pub fn stopped_at(&self) -> Option<u64> {
         self.current
@@ -545,6 +554,14 @@ fn kill_and_reap(child: &mut std::process::Child, relay: &Relay) -> bool {
 
 /// The error for a child that has already exited unsuccessfully, if it has.
 /// Non-blocking.
+/// Wait at most `limit` for `child` to exit.
+fn wait_bounded(child: &mut Child, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn exited_unsuccessfully(
     child: &mut std::process::Child,
     aligner: Aligner,
@@ -906,6 +923,14 @@ impl PairedAlignerStream {
     pub fn exit_failure(&mut self) -> Option<AlignerError> {
         if self.current.is_none() {
             let _ = self.child.wait();
+        }
+        self.failure()
+    }
+
+    /// [`exit_failure`](Self::exit_failure), waiting at most `limit`.
+    pub fn exit_failure_within(&mut self, limit: Duration) -> Option<AlignerError> {
+        if self.current.is_none() {
+            wait_bounded(&mut self.child, limit);
         }
         self.failure()
     }

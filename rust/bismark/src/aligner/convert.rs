@@ -634,10 +634,8 @@ pub(crate) fn convert_fasta_into<W: Write + ?Sized>(
 /// The temp-file stem of the single-pass tagged conversion.
 pub(crate) const TAGGED_FILE_BASE: &str = "_CT_GA_tagged";
 
-/// The single-pass tagged loop for one read file: per record, the `__CT`-tagged
-/// record converted with `ct_half`, then the `__GA`-tagged record with the other
-/// conversion. The tag goes before `id_suffix` (`<id>__CT/1/1`); `skip`/`upto`
-/// count input records. Returns `(records, tab-in-ID count)`.
+/// Per record, `<id>__CT<id_suffix>` converted with `ct_half`, then `__GA` with the other
+/// conversion; `skip`/`upto` count input records. Returns `(records, tab-in-ID count)`.
 pub(crate) fn convert_tagged_into<W: Write + ?Sized>(
     reader: &mut dyn BufRead,
     opts: &ConvertOptions,
@@ -791,36 +789,8 @@ pub fn convert_se_tagged_interleaved(
     })
 }
 
-/// Model-(b) single-pass **paired-end** conversion for non-directional combined-index —
-/// the PE analog of [`convert_se_tagged_interleaved`]. Writes TWO conversion-tagged
-/// interleaved temp files (one `-1`, one `-2`); per input read PAIR it emits, base-id
-/// contiguous, the `__CT` pair (the C→T-reads pass → OT/OB) then the `__GA` pair (the
-/// G→A-reads pass → CTOT/CTOB):
-///   - `-1` file: `<id1>__CT/1/1` (mate 1 → **C→T**) then `<id1>__GA/1/1` (mate 1 → **G→A**).
-///   - `-2` file: `<id2>__CT/2/2` (mate 2 → **G→A**) then `<id2>__GA/2/2` (mate 2 → **C→T**).
-///
-/// Bowtie 2 reads the two files in lockstep → pair 1 = (`__CT/1/1`, `__CT/2/2`) [C→T-reads
-/// pass: `-1 C→T -2 G→A` → OT/OB], pair 2 = (`__GA/1/1`, `__GA/2/2`) [G→A-reads pass:
-/// `-1 G→A -2 C→T` → CTOT/CTOB] — exactly the per-pass mate conversions parallel model (a)
-/// produces (`process_pe_chunk_combined_nondir`).
-///
-/// **⚠️ TAG PLACEMENT — LOAD-BEARING (rev-1 / reviews A-I1 + B-I1, both caught it).** The
-/// `__CT`/`__GA` tag is inserted on the base id **BEFORE** the `/1/1`,`/2/2` mate suffix
-/// `pe_id_suffix` appends — so the emitted qname is `<base>__CT/1/1`, NOT `<base>/1/1__CT`.
-/// Bowtie 2 strips the OUTER `/1` → `<base>__CT/1`; [`crate::aligner::align::SamPair::from_lines`]
-/// detects read 1 by `.strip_suffix("/1")` → `seq_id = <base>__CT`; the driver then strips
-/// the tag off the `seq_id` to recover `(<base>, Ct)`. Tag-AFTER-suffix (`<base>/1/1__CT`)
-/// would leave `/1` not the qname tail → `from_lines` fails to pair → dies on every read.
-/// SE has no mate suffix, so this is a genuinely PE-new detail (the literal-qname
-/// round-trip test in `lib.rs` locks it).
-///
-/// `skip`/`upto` gate the BASE pair count `N` (NOT the `2N` emitted pairs — no mid-pair
-/// truncation). A post-`fix_id` id (either mate) already ending `__CT`/`__GA` is a fatal
-/// error (un-splittable — never-silent). The returned `count` is `N` on both files.
-/// **PE FastA never gzips** (Perl 5311-5314; cf. [`bisulfite_convert_fasta_pe_kind`]);
-/// FastQ honors `--gzip`. Both temps are intermediate, fed straight to Bowtie 2. They are
-/// named `<prefix.>?<basename>(_<mate>)?_CT_GA_tagged.<ext>`, with the mate when
-/// `opts.mate_in_name` is set.
+/// Test oracle for [`convert_pe_tagged_interleaved`]: both mates read in lockstep,
+/// stopping at the shorter file.
 #[cfg(test)]
 pub(crate) fn convert_pe_tagged_interleaved_lockstep(
     input1: &Path,
@@ -1025,11 +995,8 @@ pub(crate) fn convert_pe_tagged_interleaved_lockstep(
     ))
 }
 
-/// Single-pass **paired-end** conversion for the non-directional combined index: two
-/// tagged temp files, one per mate, each written by [`convert_tagged_into`]. Mate 1's
-/// `__CT` half is C→T and mate 2's is G→A, so Bowtie 2's first pair of each read pair
-/// is the C→T-reads pass (OT/OB) and the second the G→A-reads pass (CTOT/CTOB).
-/// Each mate is converted on its own, as for every other paired-end conversion.
+/// The single-pass tagged temp files, one per mate ([`convert_tagged_into`]); mate 1's
+/// `__CT` half is C→T and mate 2's G→A, so each `__CT` pair is the OT/OB pass.
 pub fn convert_pe_tagged_interleaved(
     input1: &Path,
     input2: &Path,
@@ -1686,6 +1653,124 @@ mod tests {
         (cr, out)
     }
 
+    /// The single-end tagged loop as it stood before `convert_tagged_into`, over
+    /// in-memory input; the oracle for the golden-bytes test below.
+    fn se_tagged_reference(input: &[u8], o: &ConvertOptions, fasta: bool) -> Vec<u8> {
+        let mut reader = input;
+        let mut out = Vec::new();
+        let (mut id, mut seq, mut id2, mut qual) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut count = 0u64;
+        loop {
+            id.clear();
+            seq.clear();
+            id2.clear();
+            qual.clear();
+            let n1 = reader.read_until(b'\n', &mut id).unwrap();
+            let n2 = reader.read_until(b'\n', &mut seq).unwrap();
+            if fasta {
+                if n1 == 0 || n2 == 0 {
+                    break;
+                }
+            } else {
+                let n3 = reader.read_until(b'\n', &mut id2).unwrap();
+                let n4 = reader.read_until(b'\n', &mut qual).unwrap();
+                if n1 == 0 || n2 == 0 || n3 == 0 || n4 == 0 {
+                    break;
+                }
+            }
+            count += 1;
+            let fixed_id = fix_id(chomp_newline(&id), o.icpc);
+            if o.skip.is_some_and(|s| s > 0 && count <= s) {
+                continue;
+            }
+            if o.upto.is_some_and(|u| u > 0 && count > u) {
+                break;
+            }
+            for (tag, conv) in [(b"__CT", ConvKind::Ct), (b"__GA", ConvKind::Ga)] {
+                out.extend_from_slice(&fixed_id);
+                out.extend_from_slice(tag);
+                out.push(b'\n');
+                out.extend_from_slice(&convert_one(&seq, conv));
+                if !fasta {
+                    out.extend_from_slice(&id2);
+                    out.extend_from_slice(&qual);
+                }
+            }
+        }
+        out
+    }
+
+    /// `convert_se_tagged_interleaved` writes the pre-refactor bytes for `--skip`,
+    /// `--upto`, `--icpc`, gzipped input, `--gzip` output and FastA.
+    #[test]
+    fn se_tagged_matches_the_reference_loop() {
+        let fq = b"@a 1\nACGTNacgt\n+\nIIIIIIIII\n@b  x\nGGCC\n+\nJJJJ\n@c\nTTTT\n+\nKKKK\n";
+        let fa = b">a 1\nACGTNacgt\n>b  x\nGGCC\n>c\nTTTT\n";
+        // (FastA, options, input name); a `.gz` name gzips the input.
+        let cases = [
+            (false, opts(false, None, None, false), "r.fq"),
+            (false, opts(false, Some(1), None, false), "r.fq"),
+            (false, opts(false, None, Some(2), false), "r.fq"),
+            (false, opts(false, Some(1), Some(2), false), "r.fq"),
+            (false, opts(false, None, None, true), "r.fq"),
+            (false, opts(true, None, None, false), "r.fq"),
+            (false, opts(false, None, None, false), "r.fq.gz"),
+            (true, opts(false, None, None, false), "r.fa"),
+            (true, opts(false, Some(1), None, true), "r.fa"),
+        ];
+        for (i, (fasta, o, name)) in cases.into_iter().enumerate() {
+            let input: &[u8] = if fasta { fa } else { fq };
+            let tmp = TempDir::new().unwrap();
+            let p = tmp.path().join(name);
+            if name.ends_with(".gz") {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(input).unwrap();
+                std::fs::write(&p, enc.finish().unwrap()).unwrap();
+            } else {
+                std::fs::write(&p, input).unwrap();
+            }
+            let td = tmp.path().join("t");
+            std::fs::create_dir_all(&td).unwrap();
+            let cr = convert_se_tagged_interleaved(&p, &td, &o, fasta).unwrap();
+            let mut got = Vec::new();
+            open_reader(&cr.path)
+                .unwrap()
+                .read_to_end(&mut got)
+                .unwrap();
+            assert_eq!(got, se_tagged_reference(input, &o, fasta), "case {i}");
+        }
+    }
+
+    /// Each mate is converted on its own, so unequal mates keep their own counts.
+    #[test]
+    fn pe_tagged_converts_unequal_mates_in_full() {
+        let tmp = TempDir::new().unwrap();
+        let (p1, p2) = (tmp.path().join("r_1.fq"), tmp.path().join("r_2.fq"));
+        std::fs::write(
+            &p1,
+            b"@a\nACGT\n+\nIIII\n@b\nACGT\n+\nIIII\n@c\nACGT\n+\nIIII\n",
+        )
+        .unwrap();
+        std::fs::write(&p2, b"@a\nACGT\n+\nIIII\n@b\nACGT\n+\nIIII\n").unwrap();
+        let td = tmp.path().join("t");
+        std::fs::create_dir_all(&td).unwrap();
+        let o = opts(false, None, None, false);
+        let (m1, m2) = convert_pe_tagged_interleaved(&p1, &p2, &td, &o, false).unwrap();
+        assert_eq!((m1.count, m2.count), (3, 2));
+        let records = |cr: &ConvertedReads| {
+            std::fs::read(&cr.path)
+                .unwrap()
+                .split(|&b| b == b'\n')
+                .count()
+                / 4
+        };
+        assert_eq!(
+            (records(&m1), records(&m2)),
+            (6, 4),
+            "two tagged records per read"
+        );
+    }
+
     #[test]
     fn tagged_fastq_interleaves_ct_then_ga_per_read() {
         // 2 reads → 4 records, CT then GA per base-id; C→T / G→A seqs; id2/qual
@@ -1782,8 +1867,8 @@ mod tests {
         ((cr1, out1), (cr2, out2))
     }
 
-    /// The per-mate PE tagged converter writes the same bytes as the lockstep one it
-    /// replaced, for mates of equal length.
+    /// The per-mate PE tagged converter writes the lockstep oracle's bytes for mates of
+    /// equal length.
     #[test]
     fn pe_tagged_per_mate_matches_the_lockstep_converter() {
         let r1 = b"@a 1\nACGTNacgt\n+\nIIIIIIIII\n@b\nGGCC\n+\nJJJJ\n@c\nTTTT\n+\nKKKK\n";
