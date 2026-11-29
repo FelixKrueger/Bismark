@@ -19,7 +19,12 @@ given to both implementations, and outputs were compared after decompression
 utilisation, and peak resident memory were recorded; the aligner runs use a process-tree memory
 sampler (wrapper plus all `bowtie2-align` children), which over-counts memory-mapped index pages
 shared between processes and so is an upper bound. The server is a shared node, so wall times carry
-some load-dependent noise. Treat all figures as indicative rather than averaged.
+some load-dependent noise. Treat all figures as indicative rather than averaged. These measurements
+were taken in June and July 2026, on builds before 3.2.0.
+
+The directional combined-index figures come from complete nf-core/methylseq `test_full` runs in
+November 2026 (7 paired-end samples, 298.6M read pairs, GRCh38, Bowtie 2 2.5.5, 12 CPUs per alignment
+task) on a dedicated 32-vCPU Xeon Platinum 8375C instance with 247 GB RAM, using the Nextflow trace.
 
 ## A rough comparison in default mode
 
@@ -132,18 +137,35 @@ without it.
 
 The aligner also offers an opt-in [combined-index mode](/Bismark/usage/alignment/) that builds one
 index holding both the C→T and G→A genomes instead of separate per-strand instances. It is
-**concordance-gated, not byte-identical**: against the faithful result about 0.1 % of reads change fate,
-almost all unique↔ambiguous flips at cross-sub-genome ties, with actual mis-placement around 0.005 %. The
-numbers below are the 32-core envelope on the Linux benchmark host, median of repeats.
+**concordance-gated, not byte-identical**. On nf-core/methylseq's `test_full` data (directional,
+Bowtie 2), mapping efficiency was 0.7–1.0 percentage points higher than with the per-strand default and
+CpG methylation 0.1–0.3 percentage points lower. In one sample, 0.93% of read pairs went from ambiguous
+to unique and 0.15% the other way, and another 0.16% stayed unique but moved, most of them with low
+mapping quality in repeats. PBAT libraries align the same way as directional ones; non-directional
+libraries have not been measured at this scale.
 
-**Directional — a clean win.** One both-strands pass replaces the two per-strand instances, so it is
-faster at every core budget (10M and full scale) and uses about **22–28 % less CPU**, for a *fixed*
-~1.3 GB memory premium that does not grow with read count (it is the one larger combined index, not the
-reads). At full scale (real WGBS paired-end, 8-core budget) directional combined runs **5298 s versus
-7373 s** for the standard two-instance path (−28 %), at 43,200 versus 59,600 core-seconds.
+**Directional — a clean win.** One both-strands pass replaces the two per-strand instances. In the
+methylseq `test_full` runs (see [Methods](#methods)), the alignment step of the 7 samples took:
+
+| `BISMARK_ALIGN`, 7 samples | Per-strand (3.5.0) | Combined, converted reads as files (3.5.0) | Combined, streamed (3.6.0) |
+|---|---|---|---|
+| Total time (longest sample) | 9.37 h (5.28 h) | 6.78 h (3.75 h) | 6.70 h (3.69 h) |
+| CPU-hours | 116.1 | 82.3 | 83.2 |
+| Peak RSS | 10.1 GB | 11.5 GB | 11.4 GB |
+
+The two combined runs share the same pipeline settings and differ only in Bismark; the per-strand run
+used methylseq's earlier resource settings, which don't change the alignment step's time. That is about **28 % less CPU** for a ~1.3 GB
+memory premium that does not grow with read count (it is the one larger combined index, not the reads).
+It was also faster at every core budget in the earlier 10M core-scaling sweep (graphs above). Up to
+3.5.x the combined mode wrote the converted reads to `--temp_dir` as files, about 0.62 GB per million
+read pairs at this read length; since 3.6.0 it streams them through named pipes with Bowtie 2, as the
+per-strand mode does (HISAT2 reads them as files in both modes). Between the two combined runs, the work
+directory peaked at 166.5 GB instead of 276.1 GB during the largest sample's alignment, and the whole
+run's peak fell to 233.9 GB, now set by deduplication and extraction.
 
 **Non-directional — the sequential model is the default, and the pick.** There are several
-concordance-gated execution models; measured at equal core budgets they rank cleanly:
+concordance-gated execution models; measured at equal core budgets (June–July 2026, before 3.2.0, with
+the converted reads written as files) they rank cleanly:
 
 | Non-directional, full-scale PE, 16-core budget | Wall | Peak RSS |
 |---|---|---|
@@ -163,7 +185,7 @@ cores**, where index-load rather than bandwidth dominates, the concurrent `--com
 can overlap the passes and be faster — the RAM win is unconditional, the wall win is for large genomes.
 At full scale the sequential default even edges out the single-pass mode — which is faster than standard
 but **not decision-equivalent** (it perturbs Bowtie 2's read-name-seeded RNG, so about 1 read in 10,000
-gets a different, equally-valid placement). **The sequential default is the pick for non-directional data**;
+gets a different placement). **The sequential default is the pick for non-directional data**;
 reach for `--combined_index_single_pass` only for its marginal extra speed at small scale, when the
 non-decision-equivalence is acceptable.
 
@@ -284,8 +306,7 @@ Pro, 55.7M paired-end reads, GRCh38):
 
 ## Further work
 
-The parallel-capable post-alignment tools are now covered at both 10M and full (~64M) scale (above).
-A couple of measurements remain: a full-length aligner core-scaling sweep (single-end and paired-end
-directional), in progress; and rammap on paired-end data, which is single-end only at present.
+The parallel-capable post-alignment tools are covered at both 10M and full (~64M) scale (above). Apart
+from the directional combined-index figures, nothing on this page has been re-measured since 3.2.0.
 
 The methodology and raw logs for the figures here are kept with each tool in the repository.
